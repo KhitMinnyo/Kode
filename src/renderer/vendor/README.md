@@ -10,8 +10,9 @@ silently required internet access just to render a message — a real gap for an
 built around local, offline Ollama models. `index.html` now references these files
 locally instead, and the CSP no longer allows `cdnjs.cloudflare.com` at all.
 
-These files aren't committed to the repo (see `.gitignore`) since they're exact,
-unmodified third-party builds — same reasoning as not committing `node_modules`.
+These files aren't committed to the repo (see `.gitignore`). The fetch script pins
+their SHA-256 hashes and refuses to install a file that differs from the reviewed
+version.
 
 ## Setup
 
@@ -29,3 +30,7 @@ If this folder is empty, the app will still start, but markdown won't render,
 code blocks won't be syntax-highlighted, and — since DOMPurify itself is what's
 missing — `components.js`'s sanitizer falls back to plain-text escaping rather
 than allowing any HTML through, so nothing unsafe gets rendered either way.
+
+Release builds should run `bash src/renderer/vendor/fetch-vendor-libs.sh --verify`
+after install so a missing or changed asset fails the build instead of shipping a
+degraded renderer.

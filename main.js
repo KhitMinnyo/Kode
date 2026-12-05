@@ -26,6 +26,7 @@ const agentTools = require('./src/agent/tools'); // reused directly for reading 
 const GITHUB_REPO = 'KhitMinnyo/Kode';
 
 const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+const FREEMODEL_BASE_URL = 'https://freemodel.in/v1';
 
 // LM Studio (https://lmstudio.ai) runs a local OpenAI-compatible server — same wire
 // shape as Ollama, just OpenAI-style — so it's a dedicated provider fronted by the
@@ -52,16 +53,18 @@ let activeProjectIndex = -1;
 // Outstanding "please confirm this risky command" round-trips to the renderer, keyed
 // by requestId. See the 'confirm-command-request'/'confirm-command-response' pair
 // below and src/agent/tools.js's run_command.
-const pendingCommandConfirmations = new Map(); // requestId -> resolve(approved: boolean)
+const pendingCommandConfirmations = new Map(); // requestId -> { tabId, resolve(approved: boolean) }
 let commandConfirmationCounter = 0;
 const CONFIRM_COMMAND_TIMEOUT_MS = 2 * 60 * 1000; // fail safe (deny) if nobody answers
 
 // Outstanding "ask_user" round-trips to the renderer, same shape as the command-
 // confirmation pair above — keyed by requestId. See the 'ask-user-request'/
 // 'ask-user-response' pair below and src/agent/tools.js's ask_user.
-const pendingAskUserRequests = new Map(); // requestId -> resolve(answer: string|null)
+const pendingAskUserRequests = new Map(); // requestId -> { tabId, resolve(answer: string|null) }
 let askUserRequestCounter = 0;
 const ASK_USER_TIMEOUT_MS = 5 * 60 * 1000; // longer than command-confirm — answering a real question takes more thought than approve/block
+const approvedAttachmentPaths = new Set();
+const approvedAttachmentRoots = new Set();
 
 // ─── Settings ────────────────────────────────────────────────────────────────
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'kode-settings.json');
@@ -84,7 +87,7 @@ const SETTINGS_FILE = path.join(app.getPath('userData'), 'kode-settings.json');
 // (see KEY_FILE below). This still keeps keys out of plain sight in
 // kode-settings.json, but persistence now only depends on that key file still
 // being on disk — not on macOS's opinion of a code signature Kode doesn't have.
-const SECRET_FIELDS = ['deepseekApiKey', 'openaiApiKey', 'anthropicApiKey', 'openrouterApiKey', 'customApiKey', 'firecrawlApiKey', 'braveSearchApiKey'];
+const SECRET_FIELDS = ['deepseekApiKey', 'openaiApiKey', 'anthropicApiKey', 'openrouterApiKey', 'freemodelApiKey', 'customApiKey', 'firecrawlApiKey', 'braveSearchApiKey'];
 const KEY_FILE = path.join(app.getPath('userData'), '.kode-key');
 
 let _cachedLocalKey = null;
@@ -92,25 +95,24 @@ let _cachedLocalKey = null;
 /** Loads the local AES key from disk, generating and persisting one on first use. */
 function getOrCreateLocalKey() {
   if (_cachedLocalKey) return _cachedLocalKey;
-  try {
-    if (fs.existsSync(KEY_FILE)) {
+  if (fs.existsSync(KEY_FILE)) {
+    try {
       const key = fs.readFileSync(KEY_FILE);
       if (key.length === 32) {
         _cachedLocalKey = key;
         return key;
       }
+      throw new Error('Stored settings encryption key has an invalid length');
+    } catch (err) {
+      throw new Error(`Could not read the stored settings encryption key: ${err.message}`);
     }
-  } catch (err) {
-    console.warn('[Settings] Could not read local encryption key, generating a new one:', err.message);
   }
+
   const key = crypto.randomBytes(32);
   try {
     fs.writeFileSync(KEY_FILE, key, { mode: 0o600 });
   } catch (err) {
-    // Not fatal — encryptSecret/decryptSecret below still work within this run
-    // (the key is cached in memory), it just won't survive a restart, which
-    // degrades to roughly the old safeStorage failure mode rather than crashing.
-    console.warn('[Settings] Could not persist local encryption key:', err.message);
+    throw new Error(`Could not persist the settings encryption key: ${err.message}`);
   }
   _cachedLocalKey = key;
   return key;
@@ -118,26 +120,20 @@ function getOrCreateLocalKey() {
 
 /**
  * Encrypts a secret for on-disk storage using a locally-generated AES-256-GCM key
- * (see KEY_FILE above). Falls back to storing it in plaintext if that ever throws,
- * rather than failing to save the key at all.
+ * (see KEY_FILE above). Fail closed so an encryption error can never write plaintext.
  */
 function encryptSecret(value) {
   if (!value) return '';
-  try {
-    const key = getOrCreateLocalKey();
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
-    const data = Buffer.concat([cipher.update(value, 'utf-8'), cipher.final()]);
-    return {
-      __enc2: true,
-      iv: iv.toString('base64'),
-      data: data.toString('base64'),
-      tag: cipher.getAuthTag().toString('base64'),
-    };
-  } catch (err) {
-    console.warn('[Settings] Encryption failed, storing key in plaintext:', err.message);
-    return value;
-  }
+  const key = getOrCreateLocalKey();
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([cipher.update(value, 'utf-8'), cipher.final()]);
+  return {
+    __enc2: true,
+    iv: iv.toString('base64'),
+    data: data.toString('base64'),
+    tag: cipher.getAuthTag().toString('base64'),
+  };
 }
 
 /** Reverses encryptSecret(); also transparently accepts old plaintext- and safeStorage-format settings files. */
@@ -190,13 +186,15 @@ function loadSettings() {
 
 function getDefaultSettings() {
   return {
-    provider: 'ollama',          // 'ollama' | 'lmstudio' | 'deepseek' | 'openai' | 'anthropic' | 'openrouter' | 'custom'
+    provider: 'ollama',          // 'ollama' | 'lmstudio' | 'deepseek' | 'openai' | 'anthropic' | 'openrouter' | 'freemodel' | 'custom'
     ollamaHost: 'localhost',     // Ollama server hostname/IP
     ollamaPort: 11434,           // Ollama server port
     deepseekApiKey: '',          // DeepSeek API key
     openaiApiKey: '',            // OpenAI (ChatGPT) API key
     anthropicApiKey: '',         // Anthropic (Claude) API key
     openrouterApiKey: '',        // OpenRouter API key (openrouter.ai) — base URL is fixed, see OPENROUTER_BASE_URL
+    freemodelApiKey: '',         // FreeModel API key (freemodel.in) — base URL is fixed, see FREEMODEL_BASE_URL
+    freemodelContextSize: 32768, // Assumed model context window; configurable because FreeModel models vary
     customApiKey: '',            // API key for the custom OpenAI-compatible provider (optional — many self-hosted servers don't need one)
     customBaseUrl: '',           // Base URL for the custom provider, e.g. https://api.groq.com/openai/v1
     customContextSize: 32768,    // Assumed context window for the custom provider — not auto-detectable, see src/custom/client.js
@@ -218,14 +216,17 @@ function getDefaultSettings() {
  * only the on-disk copy is transformed.
  */
 function saveSettings(newSettings) {
+  const toDisk = { ...newSettings };
+  for (const field of SECRET_FIELDS) {
+    toDisk[field] = encryptSecret(newSettings[field]);
+  }
+  const tempFile = `${SETTINGS_FILE}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    const toDisk = { ...newSettings };
-    for (const field of SECRET_FIELDS) {
-      toDisk[field] = encryptSecret(newSettings[field]);
-    }
-    fs.writeFileSync(SETTINGS_FILE, JSON.stringify(toDisk, null, 2), 'utf-8');
+    fs.writeFileSync(tempFile, JSON.stringify(toDisk, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tempFile, SETTINGS_FILE);
   } catch (err) {
-    console.error('Failed to save settings:', err.message);
+    try { fs.unlinkSync(tempFile); } catch { /* no temporary file to clean up */ }
+    throw err;
   }
 }
 
@@ -339,6 +340,7 @@ let deepseekClient = new DeepSeekClient(appSettings.deepseekApiKey || '');
 let openaiClient = new OpenAIClient(appSettings.openaiApiKey || '');
 let anthropicClient = new AnthropicClient(appSettings.anthropicApiKey || '');
 let openrouterClient = new CustomClient(appSettings.openrouterApiKey || '', OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_CONTEXT_SIZE);
+let freemodelClient = new CustomClient(appSettings.freemodelApiKey || '', FREEMODEL_BASE_URL, appSettings.freemodelContextSize || 32768);
 let customClient = new CustomClient(appSettings.customApiKey || '', appSettings.customBaseUrl || '', appSettings.customContextSize || 32768);
 let lmstudioClient = new CustomClient('', normalizeLmStudioUrl(appSettings.lmstudioBaseUrl), appSettings.lmstudioContextSize || LMSTUDIO_DEFAULT_CONTEXT_SIZE);
 
@@ -349,6 +351,7 @@ function getActiveClient() {
     case 'openai': return openaiClient;
     case 'anthropic': return anthropicClient;
     case 'openrouter': return openrouterClient;
+    case 'freemodel': return freemodelClient;
     case 'lmstudio': return lmstudioClient;
     case 'custom': return customClient;
     default: return ollamaClient;
@@ -363,7 +366,7 @@ function getActiveClient() {
 // mutable this._abortController field, reassigned per chat() call and nulled by
 // abort() — see e.g. src/ollama/client.js) are NOT safe for two callers to share
 // at once: two tabs sharing one instance would stomp each other's abort/stop and
-// corrupt each other's in-flight state. The 6 module-level clients above remain
+// corrupt each other's in-flight state. The module-level clients above remain
 // exactly as before and are still used for quick, one-shot, non-concurrent calls
 // that don't need isolation (list-models, check-connection, warm-model,
 // test-connection) — only actual message generation goes through a tab's own pair.
@@ -376,6 +379,7 @@ function createClientForActiveProvider() {
     case 'openai': return new OpenAIClient(appSettings.openaiApiKey || '');
     case 'anthropic': return new AnthropicClient(appSettings.anthropicApiKey || '');
     case 'openrouter': return new CustomClient(appSettings.openrouterApiKey || '', OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_CONTEXT_SIZE);
+    case 'freemodel': return new CustomClient(appSettings.freemodelApiKey || '', FREEMODEL_BASE_URL, appSettings.freemodelContextSize || 32768);
     case 'custom': return new CustomClient(appSettings.customApiKey || '', appSettings.customBaseUrl || '', appSettings.customContextSize || 32768);
     case 'lmstudio': return new CustomClient('', normalizeLmStudioUrl(appSettings.lmstudioBaseUrl), appSettings.lmstudioContextSize || LMSTUDIO_DEFAULT_CONTEXT_SIZE);
     default: return new OllamaClient(buildOllamaUrl(appSettings.ollamaHost, appSettings.ollamaPort));
@@ -389,6 +393,10 @@ function applySettingsToClient(client, provider) {
     case 'openai': client.updateApiKey(appSettings.openaiApiKey || ''); break;
     case 'anthropic': client.updateApiKey(appSettings.anthropicApiKey || ''); break;
     case 'openrouter': client.updateApiKey(appSettings.openrouterApiKey || ''); break;
+    case 'freemodel':
+      client.updateApiKey(appSettings.freemodelApiKey || '');
+      client.updateContextSize(appSettings.freemodelContextSize || 32768);
+      break;
     case 'custom':
       client.updateApiKey(appSettings.customApiKey || '');
       client.updateBaseUrl(appSettings.customBaseUrl || '');
@@ -419,9 +427,43 @@ function getOrCreateTabAgent(tabId) {
 /** Stops any in-flight generation for a tab and discards its agent/client. Call when a tab is closed. */
 function removeTabAgent(tabId) {
   const entry = tabAgents.get(tabId);
-  if (!entry) return;
-  try { entry.agentCore.stopGeneration(); } catch { /* already idle */ }
-  tabAgents.delete(tabId);
+  if (entry) {
+    try { entry.agentCore.stopGeneration(); } catch { /* already idle */ }
+    tabAgents.delete(tabId);
+  }
+  cancelPendingInteractions(tabId);
+}
+
+function cancelPendingInteractions(tabId) {
+  for (const [requestId, pending] of pendingCommandConfirmations.entries()) {
+    if (pending.tabId !== tabId) continue;
+    pendingCommandConfirmations.delete(requestId);
+    try { if (!pending.sender.isDestroyed()) pending.sender.send('confirm-command-cancelled', { requestId }); } catch { /* renderer closed during cancellation */ }
+    pending.resolve(false);
+  }
+  for (const [requestId, pending] of pendingAskUserRequests.entries()) {
+    if (pending.tabId !== tabId) continue;
+    pendingAskUserRequests.delete(requestId);
+    try { if (!pending.sender.isDestroyed()) pending.sender.send('ask-user-cancelled', { requestId }); } catch { /* renderer closed during cancellation */ }
+    pending.resolve(null);
+  }
+}
+
+function stopAllTabAgents() {
+  for (const { agentCore } of tabAgents.values()) {
+    try { agentCore.stopGeneration(); } catch { /* ignore — already idle */ }
+  }
+  tabAgents.clear();
+  for (const [requestId, pending] of pendingCommandConfirmations.entries()) {
+    try { if (!pending.sender.isDestroyed()) pending.sender.send('confirm-command-cancelled', { requestId }); } catch { /* renderer closed during cancellation */ }
+    pending.resolve(false);
+  }
+  pendingCommandConfirmations.clear();
+  for (const [requestId, pending] of pendingAskUserRequests.entries()) {
+    try { if (!pending.sender.isDestroyed()) pending.sender.send('ask-user-cancelled', { requestId }); } catch { /* renderer closed during cancellation */ }
+    pending.resolve(null);
+  }
+  pendingAskUserRequests.clear();
 }
 
 /**
@@ -441,6 +483,8 @@ function reconfigureTabAgentsOnSettingsChange() {
       entry.agentCore.setGenerationOptions(appSettings);
       entry.agentCore.setToolApiKeys(appSettings);
     } else {
+      try { entry.agentCore.stopGeneration(); } catch { /* ignore — already idle */ }
+      cancelPendingInteractions(tabId);
       const client = createClientForActiveProvider();
       const agentCore = new AgentCore(client, appSettings.maxContextTokens, appSettings.provider, appSettings.maxToolIterations);
       agentCore.setGenerationOptions(appSettings);
@@ -459,7 +503,17 @@ function loadChats() {
   try {
     if (fs.existsSync(CHATS_FILE)) {
       const data = fs.readFileSync(CHATS_FILE, 'utf-8');
-      chats = JSON.parse(data);
+      const saved = JSON.parse(data);
+      if (Array.isArray(saved)) {
+        chats = saved;
+        try { saveChats(); } catch (err) { console.warn('[Chats] Could not migrate legacy history:', err.message); }
+      } else if (saved && saved.encryptedChats) {
+        const decrypted = JSON.parse(decryptSecret(saved.encryptedChats));
+        if (!Array.isArray(decrypted)) throw new Error('Stored chat data has an invalid format');
+        chats = decrypted;
+      } else {
+        throw new Error('Stored chat data has an invalid format');
+      }
     }
   } catch (err) {
     console.error('Failed to load chats:', err.message);
@@ -468,10 +522,14 @@ function loadChats() {
 }
 
 function saveChats() {
+  const tempFile = `${CHATS_FILE}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(CHATS_FILE, JSON.stringify(chats, null, 2), 'utf-8');
+    const saved = { version: 1, encryptedChats: encryptSecret(JSON.stringify(chats)) };
+    fs.writeFileSync(tempFile, JSON.stringify(saved, null, 2), { encoding: 'utf-8', mode: 0o600 });
+    fs.renameSync(tempFile, CHATS_FILE);
   } catch (err) {
-    console.error('Failed to save chats:', err.message);
+    try { fs.unlinkSync(tempFile); } catch { /* no temporary file to clean up */ }
+    throw new Error(`Failed to save chats: ${err.message}`);
   }
 }
 
@@ -519,6 +577,39 @@ function getActiveProjectFolder() {
     : null;
 }
 
+function isPathWithin(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+function canonicalExistingPath(candidate) {
+  if (typeof candidate !== 'string' || !candidate.trim()) return null;
+  try { return fs.realpathSync(path.resolve(candidate)); } catch { return null; }
+}
+
+function authorizeLocalReadPath(candidate) {
+  const canonical = canonicalExistingPath(candidate);
+  if (!canonical) return null;
+  if (approvedAttachmentPaths.has(canonical)) return canonical;
+
+  const roots = [...approvedAttachmentRoots];
+  for (const project of projects) {
+    const root = canonicalExistingPath(project.path);
+    if (root) roots.push(root);
+  }
+  return roots.some((root) => isPathWithin(root, canonical)) ? canonical : null;
+}
+
+function isTrustedAppFrame(event) {
+  try {
+    const frameUrl = event.senderFrame?.url;
+    return !!frameUrl && new URL(frameUrl).protocol === 'file:' &&
+      path.resolve(fileURLToPath(frameUrl)) === path.resolve(__dirname, 'src', 'renderer', 'index.html');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Builds the onConfirmCommand callback threaded into AgentCore.processMessage for a
  * single send-message call, or null when the user has turned the safety toggle off
@@ -530,8 +621,8 @@ function getActiveProjectFolder() {
  * is gone or nobody responds within CONFIRM_COMMAND_TIMEOUT_MS, fails safe by denying
  * the command rather than hanging the agent loop forever.
  */
-function makeConfirmCommandCallback(sender, tabId) {
-  if (!appSettings.confirmRiskyCommands) return null;
+function makeConfirmCommandCallback(sender, tabId, force = false) {
+  if (!force && !appSettings.confirmRiskyCommands) return null;
 
   return (command, label) => {
     if (sender.isDestroyed()) return Promise.resolve(false);
@@ -543,9 +634,13 @@ function makeConfirmCommandCallback(sender, tabId) {
         resolve(false);
       }, CONFIRM_COMMAND_TIMEOUT_MS);
 
-      pendingCommandConfirmations.set(requestId, (approved) => {
-        clearTimeout(timer);
-        resolve(approved);
+      pendingCommandConfirmations.set(requestId, {
+        tabId,
+        sender,
+        resolve: (approved) => {
+          clearTimeout(timer);
+          resolve(approved);
+        },
       });
 
       sender.send('confirm-command-request', { requestId, command, label, tabId });
@@ -577,9 +672,13 @@ function makeAskUserCallback(sender, tabId) {
         resolve(null);
       }, ASK_USER_TIMEOUT_MS);
 
-      pendingAskUserRequests.set(requestId, (answer) => {
-        clearTimeout(timer);
-        resolve(answer);
+      pendingAskUserRequests.set(requestId, {
+        tabId,
+        sender,
+        resolve: (answer) => {
+          clearTimeout(timer);
+          resolve(answer);
+        },
       });
 
       sender.send('ask-user-request', { requestId, question, options, tabId });
@@ -671,6 +770,7 @@ function createMainWindow() {
   });
 
   mainWindow.on('closed', () => {
+    stopAllTabAgents();
     mainWindow = null;
   });
 
@@ -816,6 +916,7 @@ function registerIPCHandlers() {
    * safety.
    */
   ipcMain.handle('send-message', async (event, { tabId, model, message, history, projectPath, images }) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     const sender = event.sender;
     const effectiveTabId = tabId || 'default';
     const { agentCore } = getOrCreateTabAgent(effectiveTabId);
@@ -828,7 +929,22 @@ function registerIPCHandlers() {
     try {
         // Prefer the calling tab's own project folder; fall back to the legacy
         // global "active project" only when the caller didn't pass one.
-        const activeFolder = projectPath || getActiveProjectFolder();
+        const activeFolder = projectPath === undefined ? getActiveProjectFolder() : projectPath;
+        if (activeFolder && !projects.some((project) => path.resolve(project.path) === path.resolve(activeFolder))) {
+          throw new Error('The selected project is no longer registered in Kode. Reopen it and try again.');
+        }
+        const messageImages = Array.isArray(images) ? images : [];
+        if (messageImages.length > 8) throw new Error('A message can include at most 8 images.');
+        let totalImageBytes = 0;
+        for (const image of messageImages) {
+          if (!image || typeof image.data !== 'string' || !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(image.data) || !Object.hasOwn(MEDIA_TYPE_EXTENSIONS, image.mediaType)) {
+            throw new Error('An attached image has invalid data or media type.');
+          }
+          const imageBytes = Buffer.from(image.data, 'base64').length;
+          if (imageBytes > MAX_IMAGE_BYTES) throw new Error('An attached image exceeds the 10 MB limit.');
+          totalImageBytes += imageBytes;
+        }
+        if (totalImageBytes > 20 * 1024 * 1024) throw new Error('Combined attached images exceed the 20 MB limit.');
 
         const result = await agentCore.processMessage(
           message,
@@ -868,7 +984,8 @@ function registerIPCHandlers() {
           // Images attached to THIS message (pasted screenshots, dropped/attached
           // image files). Sent as real image content to vision-capable models — see
           // src/shared/messageContent.js.
-          Array.isArray(images) ? images : []
+          messageImages,
+          makeConfirmCommandCallback(sender, effectiveTabId, true)
         );
 
       // Notify renderer that streaming is complete
@@ -956,6 +1073,7 @@ ${err.message}`;
     try {
       const entry = tabAgents.get(tabId || 'default');
       if (entry) entry.agentCore.stopGeneration();
+      cancelPendingInteractions(tabId || 'default');
       return { success: true };
     } catch (err) {
       console.error('[IPC:stop-generation] Error:', err.message);
@@ -978,10 +1096,11 @@ ${err.message}`;
    * run_command is awaiting before it runs a risky-but-allowed command.
    */
   ipcMain.handle('confirm-command-response', (event, { requestId, approved }) => {
-    const resolve = pendingCommandConfirmations.get(requestId);
-    if (!resolve) return { success: false, error: 'No pending confirmation for this requestId (it may have already timed out).' };
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
+    const pending = pendingCommandConfirmations.get(requestId);
+    if (!pending) return { success: false, error: 'No pending confirmation for this requestId (it may have already timed out).' };
     pendingCommandConfirmations.delete(requestId);
-    resolve(!!approved);
+    pending.resolve(!!approved);
     return { success: true };
   });
 
@@ -992,10 +1111,11 @@ ${err.message}`;
    * anything else is treated the same as no response.
    */
   ipcMain.handle('ask-user-response', (event, { requestId, answer }) => {
-    const resolve = pendingAskUserRequests.get(requestId);
-    if (!resolve) return { success: false, error: 'No pending question for this requestId (it may have already timed out).' };
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
+    const pending = pendingAskUserRequests.get(requestId);
+    if (!pending) return { success: false, error: 'No pending question for this requestId (it may have already timed out).' };
     pendingAskUserRequests.delete(requestId);
-    resolve(typeof answer === 'string' && answer.trim() ? answer.trim() : null);
+    pending.resolve(typeof answer === 'string' && answer.trim() ? answer.trim() : null);
     return { success: true };
   });
 
@@ -1162,7 +1282,7 @@ ${err.message}`;
    * Set the active project by index
    */
   ipcMain.handle('set-active-project', (event, index) => {
-    if (index < 0 || index >= projects.length) {
+    if (!Number.isInteger(index) || index < -1 || index >= projects.length) {
       return { success: false, error: 'Invalid index' };
     }
     activeProjectIndex = index;
@@ -1175,7 +1295,11 @@ ${err.message}`;
    */
   ipcMain.handle('list-file-tree', async (event, rootPath, maxDepth = 3) => {
     if (!rootPath) return { success: false, error: 'No path provided' };
-    return { success: true, tree: buildFileTree(rootPath, 0, maxDepth), root: rootPath };
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
+    const canonicalRoot = canonicalExistingPath(rootPath);
+    const isRegisteredProject = canonicalRoot && projects.some((project) => canonicalExistingPath(project.path) === canonicalRoot);
+    if (!isRegisteredProject) return { success: false, error: 'File tree is limited to registered projects.' };
+    return { success: true, tree: buildFileTree(canonicalRoot, 0, maxDepth), root: canonicalRoot };
   });
 
   // ─── Attachment Handlers ────────────────────────────────────────────────────
@@ -1188,7 +1312,8 @@ ${err.message}`;
   /**
    * Native multi-file picker for attachments.
    */
-  ipcMain.handle('pick-attachment-files', async () => {
+  ipcMain.handle('pick-attachment-files', async (event) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ['openFile', 'multiSelections'],
       title: 'Attach File(s)',
@@ -1196,13 +1321,18 @@ ${err.message}`;
     if (result.canceled || result.filePaths.length === 0) {
       return { success: false, canceled: true };
     }
+    for (const filePath of result.filePaths) {
+      const canonical = canonicalExistingPath(filePath);
+      if (canonical) approvedAttachmentPaths.add(canonical);
+    }
     return { success: true, paths: result.filePaths };
   });
 
   /**
    * Native folder picker for attachments.
    */
-  ipcMain.handle('pick-attachment-folder', async () => {
+  ipcMain.handle('pick-attachment-folder', async (event) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     const result = await dialog.showOpenDialog(mainWindow, {
       properties: ['openDirectory'],
       title: 'Attach Folder',
@@ -1210,7 +1340,22 @@ ${err.message}`;
     if (result.canceled || result.filePaths.length === 0) {
       return { success: false, canceled: true };
     }
-    return { success: true, path: result.filePaths[0] };
+    const canonical = canonicalExistingPath(result.filePaths[0]);
+    if (!canonical) return { success: false, error: 'Selected folder is not accessible.' };
+    approvedAttachmentRoots.add(canonical);
+    return { success: true, path: canonical };
+  });
+
+  ipcMain.handle('register-dropped-attachment', (event, filePath) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
+    try {
+      const canonical = canonicalExistingPath(filePath);
+      if (!canonical || !fs.statSync(canonical).isFile()) return { success: false, error: 'Dropped item is not an accessible file.' };
+      approvedAttachmentPaths.add(canonical);
+      return { success: true, path: canonical };
+    } catch {
+      return { success: false, error: 'Dropped item is not an accessible file.' };
+    }
   });
 
   /**
@@ -1222,37 +1367,37 @@ ${err.message}`;
    * content being dumped in at once.
    */
   ipcMain.handle('get-attachment-content', async (event, attachedPath) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     if (!attachedPath) return { success: false, error: 'No path provided' };
     try {
-      if (!fs.existsSync(attachedPath)) {
-        return { success: false, error: 'File or folder not found' };
-      }
-      const stats = fs.statSync(attachedPath);
+      const authorizedPath = authorizeLocalReadPath(attachedPath);
+      if (!authorizedPath) return { success: false, error: 'Attachment path was not selected by the user or is outside an approved project/folder.' };
+      const stats = fs.statSync(authorizedPath);
       if (stats.isDirectory()) {
-        const tree = buildFileTree(attachedPath, 0, 3);
+        const tree = buildFileTree(authorizedPath, 0, 3);
         const text = tree.length > 0 ? formatFileTreeAsText(tree) : '(empty folder)';
-        return { success: true, type: 'folder', content: `[Attached folder: ${attachedPath}]\n${text}` };
+        return { success: true, type: 'folder', content: `[Attached folder: ${authorizedPath}]\n${text}` };
       }
       // Images can't go down the read_file path at all — it would hand the model a
       // screenshot decoded as UTF-8 garbage. They're returned as base64 instead and
       // travel to the model as real image content (see src/shared/messageContent.js).
-      if (isImagePath(attachedPath)) {
-        const stat = fs.statSync(attachedPath);
+      if (isImagePath(authorizedPath)) {
+        const stat = fs.statSync(authorizedPath);
         if (stat.size > MAX_IMAGE_BYTES) {
           return { success: false, error: `Image is ${(stat.size / 1024 / 1024).toFixed(1)}MB — the limit is ${MAX_IMAGE_BYTES / 1024 / 1024}MB` };
         }
         return {
           success: true,
           type: 'image',
-          path: attachedPath,
-          name: path.basename(attachedPath),
-          mediaType: imageMediaType(attachedPath),
-          data: fs.readFileSync(attachedPath).toString('base64'),
+          path: authorizedPath,
+          name: path.basename(authorizedPath),
+          mediaType: imageMediaType(authorizedPath),
+          data: fs.readFileSync(authorizedPath).toString('base64'),
         };
       }
 
-      const content = await agentTools.read_file({ path: attachedPath }, null);
-      return { success: true, type: 'file', content: `[Attached file: ${attachedPath}]\n${content}` };
+      const content = await agentTools.read_file({ path: authorizedPath }, null);
+      return { success: true, type: 'file', content: `[Attached file: ${authorizedPath}]\n${content}` };
     } catch (err) {
       return { success: false, error: err.message };
     }
@@ -1260,18 +1405,20 @@ ${err.message}`;
 
   /** Reads a Markdown document for the renderer's local, sanitized preview pane. */
   ipcMain.handle('get-markdown-preview', async (event, markdownPath) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     if (!markdownPath || !/\.(md|markdown|mdown|mkdn)$/i.test(markdownPath)) {
       return { success: false, error: 'Only Markdown files can be previewed.' };
     }
     try {
-      if (!fs.existsSync(markdownPath)) return { success: false, error: 'Markdown file not found.' };
-      const stats = fs.statSync(markdownPath);
+      const authorizedPath = authorizeLocalReadPath(markdownPath);
+      if (!authorizedPath) return { success: false, error: 'Markdown preview is limited to approved attachments and registered projects.' };
+      const stats = fs.statSync(authorizedPath);
       if (!stats.isFile()) return { success: false, error: 'Selected Markdown path is not a file.' };
       const MAX_MARKDOWN_PREVIEW_BYTES = 2 * 1024 * 1024;
       if (stats.size > MAX_MARKDOWN_PREVIEW_BYTES) {
         return { success: false, error: `Markdown file is too large to preview (limit: ${MAX_MARKDOWN_PREVIEW_BYTES / 1024 / 1024}MB).` };
       }
-      return { success: true, path: markdownPath, content: fs.readFileSync(markdownPath, 'utf-8') };
+      return { success: true, path: authorizedPath, content: fs.readFileSync(authorizedPath, 'utf-8') };
     } catch (err) {
       return { success: false, error: err.message };
     }
@@ -1288,6 +1435,7 @@ ${err.message}`;
    * own tools can still reach it by path afterwards.
    */
   ipcMain.handle('save-pasted-image', async (event, { bytes, mediaType, name }) => {
+    if (!isTrustedAppFrame(event)) return { success: false, error: 'Untrusted renderer frame.' };
     try {
       const buffer = Buffer.from(bytes);
       if (buffer.length === 0) return { success: false, error: 'Empty image' };
@@ -1391,8 +1539,9 @@ ${err.message}`;
    */
   ipcMain.handle('save-settings', async (event, newSettings) => {
     try {
-      appSettings = { ...getDefaultSettings(), ...newSettings };
-      saveSettings(appSettings);
+      const nextSettings = { ...getDefaultSettings(), ...newSettings };
+      saveSettings(nextSettings);
+      appSettings = nextSettings;
 
       // Reconfigure Ollama client with new host
       ollamaClient.updateBaseUrl(buildOllamaUrl(appSettings.ollamaHost, appSettings.ollamaPort));
@@ -1402,6 +1551,8 @@ ${err.message}`;
       openaiClient.updateApiKey(appSettings.openaiApiKey || '');
       anthropicClient.updateApiKey(appSettings.anthropicApiKey || '');
       openrouterClient.updateApiKey(appSettings.openrouterApiKey || '');
+      freemodelClient.updateApiKey(appSettings.freemodelApiKey || '');
+      freemodelClient.updateContextSize(appSettings.freemodelContextSize || 32768);
       customClient.updateApiKey(appSettings.customApiKey || '');
       customClient.updateBaseUrl(appSettings.customBaseUrl || '');
       customClient.updateContextSize(appSettings.customContextSize || 32768);
@@ -1422,7 +1573,7 @@ ${err.message}`;
   /**
    * Test connection to a specific host (without saving)
    */
-  ipcMain.handle('test-connection', async (event, { provider, ollamaHost, ollamaPort, deepseekApiKey, openaiApiKey, anthropicApiKey, openrouterApiKey, customApiKey, customBaseUrl, lmstudioBaseUrl }) => {
+  ipcMain.handle('test-connection', async (event, { provider, ollamaHost, ollamaPort, deepseekApiKey, openaiApiKey, anthropicApiKey, openrouterApiKey, freemodelApiKey, customApiKey, customBaseUrl, lmstudioBaseUrl }) => {
     try {
       let testClient;
       switch (provider) {
@@ -1430,6 +1581,7 @@ ${err.message}`;
         case 'openai': testClient = new OpenAIClient(openaiApiKey || ''); break;
         case 'anthropic': testClient = new AnthropicClient(anthropicApiKey || ''); break;
         case 'openrouter': testClient = new CustomClient(openrouterApiKey || '', OPENROUTER_BASE_URL); break;
+        case 'freemodel': testClient = new CustomClient(freemodelApiKey || '', FREEMODEL_BASE_URL); break;
         case 'custom': testClient = new CustomClient(customApiKey || '', customBaseUrl || ''); break;
         case 'lmstudio': testClient = new CustomClient('', normalizeLmStudioUrl(lmstudioBaseUrl)); break;
         default: testClient = new OllamaClient(buildOllamaUrl(ollamaHost, ollamaPort));
@@ -1516,7 +1668,5 @@ app.on('window-all-closed', () => {
 
 // Graceful shutdown — stop generation in every open tab, not just one.
 app.on('before-quit', () => {
-  for (const { agentCore } of tabAgents.values()) {
-    try { agentCore.stopGeneration(); } catch { /* ignore — already idle */ }
-  }
+  stopAllTabAgents();
 });

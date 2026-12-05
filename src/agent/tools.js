@@ -11,6 +11,7 @@ const embeddings = require('./embeddings');
 const { stateRoot, projectStatePath } = require('./projectStateStore');
 
 const MAX_FILE_READ_SIZE = 50 * 1024; // 50KB
+const MAX_RANGE_READ_SIZE = 16 * 1024 * 1024;
 const EXTERNAL_FETCH_TIMEOUT = 15000; // 15 seconds — for calls to external APIs (Firecrawl, Brave Search)
 
 // zsh is the default shell on modern macOS, but Kode also ships a Linux build
@@ -489,6 +490,9 @@ async function read_file(params, projectFolder, toolContext = {}) {
     // specific window of even a huge file is reachable on its own terms rather than
     // always being gated behind "read (and discard) the whole 50KB-capped file first."
     if (offset !== undefined || limit !== undefined) {
+      if (stats.size > MAX_RANGE_READ_SIZE) {
+        return `❌ Error: file is too large for a line-range read (${formatFileSize(stats.size)}; limit ${formatFileSize(MAX_RANGE_READ_SIZE)}). Use search_files to locate smaller sections.`;
+      }
       const startLine = Math.max(1, parseInt(offset, 10) || 1);
       const maxLines = Math.max(1, parseInt(limit, 10) || 2000);
 
@@ -664,6 +668,20 @@ async function authorizeShellCommand(command, toolContext = {}) {
   ];
   if (dangerous.some(pattern => pattern.test(command))) {
     return { blocked: true, result: `🚫 Blocked: This command appears to be destructive and has been blocked for safety.\nCommand: ${command}` };
+  }
+
+  const securityTool = /\b(nmap|masscan|zmap|nikto|sqlmap|hydra|gobuster|ffuf|feroxbuster|nuclei|wpscan|msfconsole|searchsploit)\b/i.test(command);
+  if (securityTool) {
+    if (typeof toolContext.confirmSecurityAction !== 'function') {
+      return { blocked: true, result: '🚫 Blocked: active security-testing commands require explicit user approval.' };
+    }
+    let approved = false;
+    try {
+      approved = await toolContext.confirmSecurityAction(command, 'active security-testing command');
+    } catch (err) {
+      console.warn('[security action authorization] approval callback failed closed:', err.message);
+    }
+    if (!approved) return { blocked: true, result: '🚫 Blocked: user did not approve this security-testing command.' };
   }
 
   const risky = [
@@ -947,6 +965,11 @@ async function http_request(params, projectFolder, toolContext = {}) {
   try {
     const parsedUrl = new URL(url);
     if (!['http:', 'https:'].includes(parsedUrl.protocol)) return '❌ Error: only HTTP and HTTPS URLs are supported.';
+    if (typeof toolContext.confirmSecurityAction !== 'function') {
+      return '🚫 Blocked: HTTP requests through this tool require explicit user approval.';
+    }
+    const approved = await toolContext.confirmSecurityAction(`${String(method).toUpperCase()} ${parsedUrl.origin}${parsedUrl.pathname}`, 'outbound HTTP request; verify the target is in scope');
+    if (!approved) return '🚫 Blocked: user did not approve this HTTP request.';
     const httpModule = parsedUrl.protocol === 'https:' ? require('https') : require('http');
 
     return new Promise((resolve) => {
@@ -1104,23 +1127,27 @@ const AUDIT_MAX_FILE_SIZE = 300 * 1024; // skip huge generated/data files as noi
  * places a hardcoded secret actually lives, and would otherwise never be scanned.
  * Other dot-directories (.vscode, .idea, etc.) are still skipped as noise.
  */
-function walkAuditFiles(root, dir = root, out = []) {
-  if (out.length >= AUDIT_MAX_FILES) return out;
+function walkAuditFiles(root, dir = root, out = [], state = { truncated: false }) {
+  if (out.length >= AUDIT_MAX_FILES) {
+    state.truncated = true;
+    return { files: out, truncated: true };
+  }
   let entries;
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    return out;
+    return { files: out, truncated: state.truncated };
   }
 
   for (const entry of entries) {
     if (out.length >= AUDIT_MAX_FILES) break;
+    if (entry.isSymbolicLink()) continue;
     const full = path.join(dir, entry.name);
 
     if (entry.isDirectory()) {
       if (AUDIT_SKIP_DIRS.has(entry.name)) continue;
       if (entry.name.startsWith('.') && entry.name !== '.') continue;
-      walkAuditFiles(root, full, out);
+      walkAuditFiles(root, full, out, state);
       continue;
     }
 
@@ -1138,7 +1165,8 @@ function walkAuditFiles(root, dir = root, out = []) {
     out.push(path.relative(root, full));
   }
 
-  return out;
+  if (out.length >= AUDIT_MAX_FILES) state.truncated = true;
+  return { files: out, truncated: state.truncated };
 }
 
 /**
@@ -1270,7 +1298,10 @@ async function security_audit(params = {}, projectFolder, toolContext = {}) {
   if (!fs.existsSync(root)) return `❌ Error: "${root}" not found.`;
 
   const rootIsDir = fs.statSync(root).isDirectory();
-  const relFiles = rootIsDir ? walkAuditFiles(root) : [path.basename(root)];
+  const walkResult = rootIsDir
+    ? walkAuditFiles(root)
+    : { files: [path.basename(root)], truncated: false };
+  const relFiles = walkResult.files;
 
   if (relFiles.length === 0) {
     return `🛡️ security_audit: no auditable files found under "${scopePath || '.'}".`;
@@ -1316,7 +1347,8 @@ async function security_audit(params = {}, projectFolder, toolContext = {}) {
   }
 
   if (findings.length === 0) {
-    return `🛡️ security_audit scanned ${relFiles.length} file(s) under "${scopePath || '.'}" — no pattern-matched issues found.\n` +
+    const truncation = walkResult.truncated ? ` The ${AUDIT_MAX_FILES}-file scan limit was reached, so this audit is incomplete.` : '';
+    return `🛡️ security_audit scanned ${relFiles.length} file(s) under "${scopePath || '.'}" — no pattern-matched issues found.${truncation}\n` +
       `(This is a regex pre-scan, not a full audit — it can't see logic/data-flow issues like broken access control or ` +
       `missing authorization checks. Still worth a manual review of auth, input validation, and access control.)`;
   }
@@ -1330,7 +1362,7 @@ async function security_audit(params = {}, projectFolder, toolContext = {}) {
 
   const counts = findings.reduce((acc, f) => { acc[f.severity] = (acc[f.severity] || 0) + 1; return acc; }, {});
   const countSummary = ['HIGH', 'MEDIUM', 'LOW'].filter((s) => counts[s]).map((s) => `${counts[s]} ${s}`).join(', ');
-  const summaryLine = `🛡️ security_audit found ${findings.length} candidate issue(s) in ${relFiles.length} file(s) scanned (${countSummary}):`;
+  const summaryLine = `🛡️ security_audit found ${findings.length} candidate issue(s) in ${relFiles.length} file(s) scanned (${countSummary})${walkResult.truncated ? `; ${AUDIT_MAX_FILES}-file scan limit reached, audit incomplete` : ''}:`;
 
   const MAX_SHOWN = 60;
   const shown = findings.slice(0, MAX_SHOWN);
@@ -1555,7 +1587,8 @@ async function apply_patch(params = {}, projectFolder, toolContext = {}) {
 
   const results = [];
   for (const fileEntry of files) {
-    const targetRel = fileEntry.newPath && fileEntry.newPath !== '/dev/null' ? fileEntry.newPath : fileEntry.oldPath;
+    const isDeletion = fileEntry.newPath === '/dev/null';
+    const targetRel = isDeletion ? fileEntry.oldPath : (fileEntry.newPath || fileEntry.oldPath);
     if (!targetRel || targetRel === '/dev/null') {
       results.push('❌ Skipped a hunk with no resolvable file path.');
       continue;
@@ -1569,10 +1602,26 @@ async function apply_patch(params = {}, projectFolder, toolContext = {}) {
     const resolvedPath = authorized.path;
 
     try {
-      const isNewFile = fileEntry.oldPath === '/dev/null' || !fs.existsSync(resolvedPath);
+      const targetExists = fs.existsSync(resolvedPath);
+      if (isDeletion) {
+        if (!targetExists) throw new PatchError(`refusing to delete ${targetRel}: the file does not exist`);
+        const original = fs.readFileSync(resolvedPath, 'utf-8');
+        const remainingContent = applyHunksToContent(original, fileEntry.hunks);
+        if (remainingContent !== '') {
+          throw new PatchError(`refusing to delete ${targetRel}: the diff does not remove the entire file`);
+        }
+        fs.unlinkSync(resolvedPath);
+        results.push(`✅ Deleted ${targetRel}.`);
+        continue;
+      }
+
+      const isNewFile = fileEntry.oldPath === '/dev/null' || !targetExists;
       let newContent;
 
       if (isNewFile) {
+        if (fileEntry.oldPath === '/dev/null' && targetExists) {
+          throw new PatchError(`refusing to create ${targetRel}: the destination already exists`);
+        }
         newContent = fileEntry.hunks
           .flatMap(h => h.lines.filter(l => l.type === '+').map(l => l.text))
           .join('\n');

@@ -1045,7 +1045,7 @@ ${newlyDroppedText}`;
    *   src/agent/tools.js's ask_user and main.js's makeAskUserCallback.
    * @returns {Promise<{response: string, toolResults: Array<{tool: string, params: object, result: string}>, hitIterationCeiling: boolean}>}
    */
-  async processMessage(userMessage, model, conversationHistory, onToken = () => {}, onToolExecution = () => {}, projectFolder = null, onStatus = () => {}, onConfirmCommand = null, onAskUser = null, images = []) {
+  async processMessage(userMessage, model, conversationHistory, onToken = () => {}, onToolExecution = () => {}, projectFolder = null, onStatus = () => {}, onConfirmCommand = null, onAskUser = null, images = [], onConfirmSecurityAction = null) {
     if (!userMessage || typeof userMessage !== 'string') {
       throw new Error('User message is required');
     }
@@ -1481,6 +1481,7 @@ ${newlyDroppedText}`;
         // tools fall back to FIRECRAWL_API_KEY/BRAVE_SEARCH_API_KEY env vars if empty).
         const toolContext = {
           confirmRiskyCommand: onConfirmCommand,
+          confirmSecurityAction: onConfirmSecurityAction,
           askUser: onAskUser,
           ollamaClient: this.ollamaClient,
           embedClient: this.provider === 'ollama' ? this.ollamaClient : null,

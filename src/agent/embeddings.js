@@ -54,6 +54,7 @@ function walkFiles(root, dir = root, out = []) {
 
   for (const entry of entries) {
     if (out.length >= MAX_FILES) break;
+    if (entry.isSymbolicLink()) continue;
     if (entry.name.startsWith('.') && entry.name !== '.') {
       if (!(entry.isDirectory() && entry.name === '.kode')) continue; // skip dotfiles except handled dirs above
     }

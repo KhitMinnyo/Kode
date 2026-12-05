@@ -23,32 +23,56 @@ set -uo pipefail
 cd "$(dirname "$0")"
 
 FORCE=0
-if [ "${1:-}" = "--force" ]; then
-  FORCE=1
-fi
+VERIFY_ONLY=0
+for arg in "$@"; do
+  case "$arg" in
+    --force) FORCE=1 ;;
+    --verify) VERIFY_ONLY=1 ;;
+  esac
+done
 
 # Pinned to the exact versions previously loaded from cdnjs.cloudflare.com in
 # index.html, so behavior doesn't change — only where the files come from.
-declare -A FILES=(
-  ["highlight.min.js"]="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"
-  ["github-dark.min.css"]="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css"
-  ["marked.min.js"]="https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js"
-  ["purify.min.js"]="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"
+# Indexed arrays work with the system Bash 3.2 shipped on macOS.
+FILES=(highlight.min.js github-dark.min.css marked.min.js purify.min.js)
+URLS=(
+  "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"
+  "https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark.min.css"
+  "https://cdnjs.cloudflare.com/ajax/libs/marked/12.0.0/marked.min.js"
+  "https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"
+)
+SHA256S=(
+  642278febf558c63fc04d075cfdc9b0764f6df927092a736c39d9e180ce0377f
+  9f208d022102b1d0c7aebfecd8e42ca7997d5de636649d2b31ea63093d809019
+  eb1f6b19880bc80a5fe34c6a61885173b60edda455ba7a33c98714db17d39f99
+  c0845096a7c4a6741f362ac506c94c1c7d27dc603bcc1bf64a587f76f2dbe3a1
 )
 
 any_failed=0
 any_fetched=0
 
-for name in "${!FILES[@]}"; do
+for i in "${!FILES[@]}"; do
+  name="${FILES[$i]}"
+  url="${URLS[$i]}"
+  expected_hash="${SHA256S[$i]}"
+
   if [ "$FORCE" -ne 1 ] && [ -f "$name" ]; then
     existing_size=$(wc -c < "$name" | tr -d ' ')
     if [ "$existing_size" -ge 1000 ]; then
-      echo "  ✔ $name already present ($existing_size bytes) — skipping"
-      continue
+      existing_hash=$(node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$name")
+      if [ "$existing_hash" = "$expected_hash" ]; then
+        echo "  ✔ $name verified ($existing_size bytes) — skipping"
+        continue
+      fi
     fi
   fi
 
-  url="${FILES[$name]}"
+  if [ "$VERIFY_ONLY" -eq 1 ]; then
+    echo "  ✖ $name is missing or failed SHA-256 verification" >&2
+    any_failed=1
+    continue
+  fi
+
   echo "Fetching $name ..."
   if ! curl -fsSL --max-time 20 "$url" -o "$name.tmp"; then
     echo "  ⚠️  Could not fetch $name (no internet, or $url is unreachable right now)." >&2
@@ -63,6 +87,13 @@ for name in "${!FILES[@]}"; do
     any_failed=1
     continue
   fi
+  downloaded_hash=$(node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$name.tmp")
+  if [ "$downloaded_hash" != "$expected_hash" ]; then
+    echo "  ⚠️  $name failed SHA-256 verification; refusing to install it." >&2
+    rm -f "$name.tmp"
+    any_failed=1
+    continue
+  fi
   mv "$name.tmp" "$name"
   any_fetched=1
   echo "  ✅ $name ($size bytes)"
@@ -70,6 +101,10 @@ done
 
 echo
 if [ "$any_failed" -eq 1 ]; then
+  if [ "$VERIFY_ONLY" -eq 1 ]; then
+    echo "Vendor library verification failed." >&2
+    exit 1
+  fi
   echo "Some files could not be fetched. Kode still runs — chat formatting (markdown," >&2
   echo "syntax highlighting) falls back to plain text until you re-run this script:" >&2
   echo "  bash src/renderer/vendor/fetch-vendor-libs.sh" >&2

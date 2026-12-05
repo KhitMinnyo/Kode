@@ -39,7 +39,7 @@ const RENDERER_DIR = path.join(__dirname, '..', 'src', 'renderer');
  * stubbed window.kode IPC bridge whose calls are all captured for assertions.
  * Every test gets its own independent window/app instance.
  */
-async function bootApp({ models = [{ name: 'fake-model' }] } = {}) {
+async function bootApp({ models = [{ name: 'fake-model' }], projects = [], activeProjectIndex = -1 } = {}) {
   const html = fs.readFileSync(path.join(RENDERER_DIR, 'index.html'), 'utf8');
   const dom = new JSDOM(html, { url: 'file://' + RENDERER_DIR + '/index.html' });
   const { window } = dom;
@@ -93,10 +93,12 @@ async function bootApp({ models = [{ name: 'fake-model' }] } = {}) {
     stopGenerationCalls: [],
     closeTabCalls: [],
     respondAskUserCalls: [],
+    respondConfirmCommandCalls: [],
     savePastedImageCalls: [],
     getAttachmentContentCalls: [],
     openExternalCalls: [],
     saveSettingsCalls: [],
+    setActiveProjectCalls: [],
     processes: [],  // a test can set this before opening the preview
 
     onStreamToken: null,
@@ -105,6 +107,9 @@ async function bootApp({ models = [{ name: 'fake-model' }] } = {}) {
     onStreamError: null,
     onAgentStatus: null,
     onAskUserRequest: null,
+    onAskUserCancelled: null,
+    onConfirmCommandRequest: null,
+    onConfirmCommandCancelled: null,
   };
   let chatCounter = 0;
 
@@ -113,12 +118,15 @@ async function bootApp({ models = [{ name: 'fake-model' }] } = {}) {
     checkConnection: async () => ({ connected: true, provider: 'ollama' }),
     getAppVersion: async () => '1.1.2',
     checkForUpdates: async () => ({ updateAvailable: false }),
-    getProjects: async () => ({ projects: [], activeIndex: -1 }),
+    getProjects: async () => ({ projects, activeIndex: activeProjectIndex }),
     getChats: async () => ({ chats: [], activeChatId: null }),
     getSettings: async () => ({ maxContextTokens: 16384 }),
     saveSettings: async (s) => { captured.saveSettingsCalls.push(s); return { success: true, settings: s }; },
     warmModel: async () => ({ success: true }),
-    setActiveProject: async (index) => ({ success: true, activeIndex: index }),
+    setActiveProject: async (index) => {
+      captured.setActiveProjectCalls.push(index);
+      return { success: true, activeIndex: index };
+    },
     createChat: async ({ title, model, projectPath }) => {
       chatCounter++;
       return { success: true, chat: { id: `chat_${chatCounter}`, title, model, projectPath, createdAt: Date.now(), updatedAt: Date.now() } };
@@ -167,8 +175,14 @@ contents` };
     onAgentStatus: (cb) => { captured.onAgentStatus = cb; return () => {}; },
     listProcesses: async () => ({ success: true, processes: captured.processes }),
     openExternal: async (url) => { captured.openExternalCalls.push(url); return { success: true }; },
-    onConfirmCommandRequest: () => () => {},
+    onConfirmCommandRequest: (cb) => { captured.onConfirmCommandRequest = cb; return () => {}; },
+    onConfirmCommandCancelled: (cb) => { captured.onConfirmCommandCancelled = cb; return () => {}; },
+    respondConfirmCommand: async (requestId, approved) => {
+      captured.respondConfirmCommandCalls.push({ requestId, approved });
+      return { success: true };
+    },
     onAskUserRequest: (cb) => { captured.onAskUserRequest = cb; return () => {}; },
+    onAskUserCancelled: (cb) => { captured.onAskUserCancelled = cb; return () => {}; },
     respondAskUser: async (requestId, answer) => {
       captured.respondAskUserCalls.push({ requestId, answer });
       return { success: true };
@@ -201,6 +215,56 @@ test('provider-supplied model names are rendered as text, not HTML', async () =>
   const title = document.getElementById('chat-title');
   assert.equal(title.querySelector('img'), null);
   assert.equal(title.querySelector('strong').textContent, '<img src=x onerror=alert(1)>');
+});
+
+test('model IDs with selector syntax do not break tab switching', async () => {
+  const { dom, document } = await bootApp({ models: [{ name: 'vendor"model]name' }] });
+  after(() => dom.window.close());
+
+  document.querySelector('.tab-bar-add-btn').click();
+  await new Promise((r) => setTimeout(r, 10));
+  document.querySelectorAll('.tab-pill')[0].click();
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.ok(document.querySelectorAll('.tab-pill')[0].classList.contains('active'));
+});
+
+test('queues multiple security-action approval dialogs instead of replacing the active request', async () => {
+  const { dom, document, captured } = await bootApp();
+  after(() => dom.window.close());
+
+  captured.onConfirmCommandRequest({ requestId: 'request-1', command: 'GET https://example.test/a', label: 'outbound HTTP request' });
+  captured.onConfirmCommandRequest({ requestId: 'request-2', command: 'GET https://example.test/b', label: 'outbound HTTP request' });
+  const text = document.getElementById('command-confirm-text');
+  assert.equal(text.textContent, 'GET https://example.test/a');
+
+  document.getElementById('command-confirm-allow-btn').click();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(text.textContent, 'GET https://example.test/b');
+  assert.deepEqual(captured.respondConfirmCommandCalls, [{ requestId: 'request-1', approved: true }]);
+
+  document.getElementById('command-confirm-block-btn').click();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.deepEqual(captured.respondConfirmCommandCalls, [
+    { requestId: 'request-1', approved: true },
+    { requestId: 'request-2', approved: false },
+  ]);
+});
+
+test('an unbound tab clears the global project and sends an explicit null project path', async () => {
+  const project = { path: '/tmp/kode-project-a', name: 'Project A' };
+  const { dom, document, captured } = await bootApp({ projects: [project], activeProjectIndex: 0 });
+  after(() => dom.window.close());
+
+  document.querySelector('.tab-bar-add-btn').click();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(captured.setActiveProjectCalls.at(-1), -1);
+
+  document.getElementById('message-input').value = 'work without a project';
+  document.getElementById('send-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(captured.sendMessageCalls.length, 1);
+  assert.equal(captured.sendMessageCalls[0].projectPath, null);
 });
 
 test('renderer parallel tabs and ask_user modal', async (t) => {
@@ -714,5 +778,33 @@ test('LM Studio settings tab switches in and saves its own fields', async (t) =>
     assert.equal(s.provider, 'lmstudio');
     assert.equal(s.lmstudioBaseUrl, 'http://192.168.1.50:1234/v1');
     assert.equal(s.lmstudioContextSize, 16384);
+  });
+});
+
+test('FreeModel settings tab saves its API key and context window', async (t) => {
+  const { dom, document, captured } = await bootApp();
+  after(() => dom.window.close());
+
+  document.getElementById('settings-btn').click();
+  await new Promise((r) => setTimeout(r, 20));
+
+  await t.test('provider tab and configuration are available with the documented endpoint', () => {
+    assert.ok(document.getElementById('tab-freemodel'));
+    document.getElementById('tab-freemodel').click();
+    assert.ok(document.getElementById('config-freemodel').classList.contains('active'));
+    assert.match(document.getElementById('config-freemodel').textContent, /https:\/\/freemodel\.in\/v1/);
+  });
+
+  await t.test('saving persists the provider, key and configured context size', async () => {
+    document.getElementById('freemodel-key').value = 'fm_test_key';
+    document.getElementById('freemodel-context-size').value = '65536';
+    document.getElementById('settings-save-btn').click();
+    await new Promise((r) => setTimeout(r, 20));
+
+    assert.equal(captured.saveSettingsCalls.length, 1);
+    const s = captured.saveSettingsCalls[0];
+    assert.equal(s.provider, 'freemodel');
+    assert.equal(s.freemodelApiKey, 'fm_test_key');
+    assert.equal(s.freemodelContextSize, 65536);
   });
 });

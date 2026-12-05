@@ -78,7 +78,7 @@
   }
 
   /** Human-readable label per provider — shared by the connection status pill and Settings. */
-  const PROVIDER_LABELS = { ollama: 'Ollama', lmstudio: 'LM Studio', deepseek: 'DeepSeek', openai: 'OpenAI', anthropic: 'Claude', openrouter: 'OpenRouter', custom: 'Custom API' };
+  const PROVIDER_LABELS = { ollama: 'Ollama', lmstudio: 'LM Studio', deepseek: 'DeepSeek', openai: 'OpenAI', anthropic: 'Claude', openrouter: 'OpenRouter', freemodel: 'FreeModel', custom: 'Custom API' };
 
   /**
    * Basic debounce — delays invoking `fn` until `wait` ms have passed without
@@ -388,6 +388,7 @@
     try {
       const result = await window.kode.listModels();
       let models = result?.models || result || [];
+      const previousModel = state.currentModel;
       select.innerHTML = '';
 
       // Filter out embedding models that don't support chat
@@ -409,7 +410,11 @@
         select.appendChild(createModelOption(m));
       });
 
-      state.currentModel = models[0].name;
+      const selectedModel = models.find((model) => model.name === previousModel) || models[0];
+      state.currentModel = selectedModel.name;
+      select.value = selectedModel.name;
+      const tab = activeTab();
+      if (tab) tab.model = selectedModel.name;
       updateChatTitle();
       updateContextHint();
 
@@ -598,16 +603,14 @@
     if (tab.model) {
       state.currentModel = tab.model;
       const select = modelSelect();
-      if (select && select.querySelector(`option[value="${tab.model}"]`)) select.value = tab.model;
+      if (select && Array.from(select.options).some((option) => option.value === tab.model)) select.value = tab.model;
     }
     updateChatTitle();
 
     // The Memory/Processes panels and a few other bits key off main.js's single
     // global "active project" (they were never made tab-aware) — keep it synced
     // to whichever tab now has focus so those panels show the right project.
-    if (tab.projectIndex >= 0) {
-      try { await window.kode.setActiveProject(tab.projectIndex); } catch { /* non-critical */ }
-    }
+    try { await window.kode.setActiveProject(tab.projectIndex); } catch { /* non-critical */ }
 
     renderAttachments();
     setGeneratingUI(tab, tab.isGenerating);
@@ -687,12 +690,14 @@
 
         if (tab.model) {
           const select = modelSelect();
-          if (select && select.querySelector(`option[value="${tab.model}"]`)) {
+          if (select && Array.from(select.options).some((option) => option.value === tab.model)) {
             select.value = tab.model;
             state.currentModel = tab.model;
             updateChatTitle();
           }
         }
+
+        try { await window.kode.setActiveProject(tab.projectIndex); } catch { /* non-critical */ }
 
         document.querySelectorAll('.chat-item').forEach((el) => {
           el.classList.toggle('active', el.dataset.chatId === chatId);
@@ -2895,6 +2900,18 @@
     if (!overlay || !window.kode.onConfirmCommandRequest) return;
 
     let activeRequestId = null;
+    const requestQueue = [];
+
+    const showNextRequest = () => {
+      if (activeRequestId || requestQueue.length === 0) return;
+      const request = requestQueue.shift();
+      activeRequestId = request.requestId;
+      if (labelEl) labelEl.textContent = `⚠️ The agent requests approval for ${request.label}. Review the action before allowing.`;
+      // textContent (not innerHTML) — command text is untrusted (model/tool output)
+      // and must never be interpreted as HTML.
+      if (textEl) textEl.textContent = request.command;
+      overlay.classList.add('active');
+    };
 
     const respond = (approved) => {
       if (!activeRequestId) return;
@@ -2902,6 +2919,7 @@
       activeRequestId = null;
       overlay.classList.remove('active');
       window.kode.respondConfirmCommand(requestId, approved).catch(() => {});
+      showNextRequest();
     };
 
     if (blockBtn) blockBtn.addEventListener('click', () => respond(false));
@@ -2910,13 +2928,19 @@
     // never be silently treated as "allow" for a command that pipes/executes remote
     // content. Block/Allow are the only two ways out of this modal.
 
-    window.kode.onConfirmCommandRequest(({ requestId, command, label }) => {
-      activeRequestId = requestId;
-      if (labelEl) labelEl.textContent = `⚠️ The agent requests approval for ${label}. Review the action before allowing.`;
-      // textContent (not innerHTML) — command text is untrusted (model/tool output)
-      // and must never be interpreted as HTML.
-      if (textEl) textEl.textContent = command;
-      overlay.classList.add('active');
+    window.kode.onConfirmCommandRequest((request) => {
+      requestQueue.push(request);
+      showNextRequest();
+    });
+    window.kode.onConfirmCommandCancelled(({ requestId }) => {
+      for (let i = requestQueue.length - 1; i >= 0; i--) {
+        if (requestQueue[i].requestId === requestId) requestQueue.splice(i, 1);
+      }
+      if (activeRequestId === requestId) {
+        activeRequestId = null;
+        overlay.classList.remove('active');
+        showNextRequest();
+      }
     });
   }
 
@@ -2984,6 +3008,12 @@
       overlay.classList.add('active');
       if (freetextEl) freetextEl.focus();
     });
+    window.kode.onAskUserCancelled(({ requestId }) => {
+      if (activeRequestId !== requestId) return;
+      activeRequestId = null;
+      overlay.classList.remove('active');
+      if (freetextEl) freetextEl.value = '';
+    });
   }
 
   /* ==========================================================
@@ -3026,6 +3056,7 @@
     const tabOpenai = document.getElementById('tab-openai');
     const tabAnthropic = document.getElementById('tab-anthropic');
     const tabOpenrouter = document.getElementById('tab-openrouter');
+    const tabFreemodel = document.getElementById('tab-freemodel');
     const tabLmstudio = document.getElementById('tab-lmstudio');
     const tabCustom = document.getElementById('tab-custom');
 
@@ -3034,6 +3065,7 @@
     if (tabOpenai) tabOpenai.addEventListener('click', () => switchProviderTab('openai'));
     if (tabAnthropic) tabAnthropic.addEventListener('click', () => switchProviderTab('anthropic'));
     if (tabOpenrouter) tabOpenrouter.addEventListener('click', () => switchProviderTab('openrouter'));
+    if (tabFreemodel) tabFreemodel.addEventListener('click', () => switchProviderTab('freemodel'));
     if (tabLmstudio) tabLmstudio.addEventListener('click', () => switchProviderTab('lmstudio'));
     if (tabCustom) tabCustom.addEventListener('click', () => switchProviderTab('custom'));
 
@@ -3043,6 +3075,7 @@
     const testOpenai = document.getElementById('test-openai-btn');
     const testAnthropic = document.getElementById('test-anthropic-btn');
     const testOpenrouter = document.getElementById('test-openrouter-btn');
+    const testFreemodel = document.getElementById('test-freemodel-btn');
     const testLmstudio = document.getElementById('test-lmstudio-btn');
     const testCustom = document.getElementById('test-custom-btn');
 
@@ -3051,6 +3084,7 @@
     if (testOpenai) testOpenai.addEventListener('click', testOpenaiConnection);
     if (testAnthropic) testAnthropic.addEventListener('click', testAnthropicConnection);
     if (testOpenrouter) testOpenrouter.addEventListener('click', testOpenrouterConnection);
+    if (testFreemodel) testFreemodel.addEventListener('click', testFreemodelConnection);
     if (testLmstudio) testLmstudio.addEventListener('click', testLmstudioConnection);
     if (testCustom) testCustom.addEventListener('click', testCustomConnection);
 
@@ -3059,6 +3093,7 @@
     setupKeyVisibilityToggle('toggle-openai-key-vis', 'openai-key');
     setupKeyVisibilityToggle('toggle-anthropic-key-vis', 'anthropic-key');
     setupKeyVisibilityToggle('toggle-openrouter-key-vis', 'openrouter-key');
+    setupKeyVisibilityToggle('toggle-freemodel-key-vis', 'freemodel-key');
     setupKeyVisibilityToggle('toggle-custom-key-vis', 'custom-key');
     setupKeyVisibilityToggle('toggle-firecrawl-key-vis', 'firecrawl-key');
     setupKeyVisibilityToggle('toggle-brave-key-vis', 'brave-key');
@@ -3093,6 +3128,8 @@
       const openaiKeyInput = document.getElementById('openai-key');
       const anthropicKeyInput = document.getElementById('anthropic-key');
       const openrouterKeyInput = document.getElementById('openrouter-key');
+      const freemodelKeyInput = document.getElementById('freemodel-key');
+      const freemodelContextInput = document.getElementById('freemodel-context-size');
       const customBaseUrlInput = document.getElementById('custom-base-url');
       const customKeyInput = document.getElementById('custom-key');
       const customContextInput = document.getElementById('custom-context-size');
@@ -3111,6 +3148,8 @@
       if (openaiKeyInput) openaiKeyInput.value = settings.openaiApiKey || '';
       if (anthropicKeyInput) anthropicKeyInput.value = settings.anthropicApiKey || '';
       if (openrouterKeyInput) openrouterKeyInput.value = settings.openrouterApiKey || '';
+      if (freemodelKeyInput) freemodelKeyInput.value = settings.freemodelApiKey || '';
+      if (freemodelContextInput) freemodelContextInput.value = String(settings.freemodelContextSize || 32768);
       if (customBaseUrlInput) customBaseUrlInput.value = settings.customBaseUrl || '';
       if (customKeyInput) customKeyInput.value = settings.customApiKey || '';
       if (customContextInput) customContextInput.value = String(settings.customContextSize || 32768);
@@ -3151,6 +3190,7 @@
     document.getElementById('config-openai')?.classList.toggle('active', provider === 'openai');
     document.getElementById('config-anthropic')?.classList.toggle('active', provider === 'anthropic');
     document.getElementById('config-openrouter')?.classList.toggle('active', provider === 'openrouter');
+    document.getElementById('config-freemodel')?.classList.toggle('active', provider === 'freemodel');
     document.getElementById('config-lmstudio')?.classList.toggle('active', provider === 'lmstudio');
     document.getElementById('config-custom')?.classList.toggle('active', provider === 'custom');
 
@@ -3267,6 +3307,7 @@
   // OpenRouter's base URL is fixed (see main.js's OPENROUTER_BASE_URL) — only the key
   // is user-supplied, so this fits the plain API-key flow just like the three above.
   const testOpenrouterConnection = () => testApiKeyConnection({ provider: 'openrouter', btnId: 'test-openrouter-btn', resultId: 'openrouter-result', inputId: 'openrouter-key', label: 'OpenRouter' });
+  const testFreemodelConnection = () => testApiKeyConnection({ provider: 'freemodel', btnId: 'test-freemodel-btn', resultId: 'freemodel-result', inputId: 'freemodel-key', label: 'FreeModel' });
 
   /**
    * "Other (Custom)" needs its own flow rather than testApiKeyConnection() — it
@@ -3354,7 +3395,7 @@
   }
 
   function clearTestResults() {
-    ['ollama-result', 'deepseek-result', 'openai-result', 'anthropic-result', 'openrouter-result', 'lmstudio-result', 'custom-result'].forEach(id => {
+    ['ollama-result', 'deepseek-result', 'openai-result', 'anthropic-result', 'openrouter-result', 'freemodel-result', 'lmstudio-result', 'custom-result'].forEach(id => {
       const el = document.getElementById(id);
       if (el) {
         el.className = 'connection-result';
@@ -3371,6 +3412,8 @@
     const openaiApiKey = document.getElementById('openai-key')?.value?.trim() || '';
     const anthropicApiKey = document.getElementById('anthropic-key')?.value?.trim() || '';
     const openrouterApiKey = document.getElementById('openrouter-key')?.value?.trim() || '';
+    const freemodelApiKey = document.getElementById('freemodel-key')?.value?.trim() || '';
+    const freemodelContextSize = parseInt(document.getElementById('freemodel-context-size')?.value, 10) || 32768;
     const customBaseUrl = document.getElementById('custom-base-url')?.value?.trim() || '';
     const customApiKey = document.getElementById('custom-key')?.value?.trim() || '';
     const customContextSize = parseInt(document.getElementById('custom-context-size')?.value, 10) || 32768;
@@ -3392,6 +3435,8 @@
         openaiApiKey,
         anthropicApiKey,
         openrouterApiKey,
+        freemodelApiKey,
+        freemodelContextSize,
         customBaseUrl,
         customApiKey,
         customContextSize,

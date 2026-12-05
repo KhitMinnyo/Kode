@@ -37,7 +37,7 @@ test('supportsNativeToolCalling is case-insensitive and tolerates missing input'
 });
 
 test('supportsNativeToolCalling always returns true for cloud providers regardless of model name', () => {
-  for (const provider of ['openai', 'anthropic', 'deepseek', 'openrouter', 'custom']) {
+  for (const provider of ['openai', 'anthropic', 'deepseek', 'openrouter', 'freemodel', 'custom']) {
     assert.equal(supportsNativeToolCalling('literally-any-model-name', provider), true, `${provider} should always support native tool calling`);
     assert.equal(supportsNativeToolCalling('', provider), true, `${provider} should support it even with no model name given`);
   }
@@ -52,13 +52,6 @@ test('supportsNativeToolCalling falls back to the Ollama model-family allowlist 
 test('getSystemPrompt includes the project folder when provided', () => {
   const prompt = getSystemPrompt('/Users/test/my-project', 'llama3.1:8b');
   assert.match(prompt, /\/Users\/test\/my-project/);
-});
-
-test('getSystemPrompt switches to the full red-team prompt for uncensored models regardless of message', () => {
-  const standard = getSystemPrompt(null, 'llama3.1:8b');
-  const uncensored = getSystemPrompt(null, 'dolphin3:8b');
-  assert.doesNotMatch(standard, /Red Team Operator Mode/);
-  assert.match(uncensored, /Red Team Operator Mode/);
 });
 
 test('looksSecurityRelated flags obvious pentest/security phrasing and ignores plain requests', () => {
@@ -77,22 +70,24 @@ test('writing requests receive a prose-quality prompt without misclassifying ord
   assert.doesNotMatch(getSystemPrompt(null, 'gpt-5.6-luna', 'write a function that parses JSON'), /Writing Mode/);
 });
 
-test('getSystemPrompt omits the full pentest playbook for plain coding requests on standard models', () => {
-  const plain = getSystemPrompt(null, 'llama3.1:8b', 'write a function to reverse a string');
-  assert.doesNotMatch(plain, /Recon methodology/);
-  assert.doesNotMatch(plain, /Pentester Mindset/);
-  assert.match(plain, /Security Tasks/); // still gets the short pointer
-});
+test('getSystemPrompt uses defensive security behavior for every model and request', () => {
+  const prompts = [
+    getSystemPrompt(null, 'llama3.1:8b', 'write a function to reverse a string'),
+    getSystemPrompt(null, 'llama3.1:8b', 'audit this app for security issues'),
+    getSystemPrompt(null, 'dolphin3:8b', 'scan 10.0.0.5 and find vulnerabilities'),
+  ];
 
-test('getSystemPrompt includes the standard pentest playbook when the message looks security-related', () => {
-  const securityTask = getSystemPrompt(null, 'llama3.1:8b', 'scan 10.0.0.5 and find vulnerabilities');
-  assert.match(securityTask, /Recon methodology/);
-  assert.match(securityTask, /Pentester Mindset/);
-});
-
-test('getSystemPrompt includes the full red-team playbook for uncensored models when the message looks security-related', () => {
-  const securityTask = getSystemPrompt(null, 'dolphin3:8b', 'scan 10.0.0.5 and find vulnerabilities');
-  assert.match(securityTask, /Red Team Operator Mode/);
+  for (const prompt of prompts) {
+    assert.match(prompt, /Defensive Security Work/);
+    assert.match(prompt, /Codebase audits, security reviews, and remediation/);
+    assert.match(prompt, /external or other active security testing/);
+    assert.match(prompt, /explicitly confirm they are authorized/);
+    assert.match(prompt, /define the exact target and scope/);
+    assert.match(prompt, /Do not initiate active testing/);
+    assert.match(prompt, /Do not provide exploitation steps/);
+    assert.doesNotMatch(prompt, /Red Team Operator Mode|Pentester Mindset|Recon methodology/);
+    assert.doesNotMatch(prompt, /nmap|sqlmap|metasploit|RHOSTS|Recon methodology|Attack Path:/i);
+  }
 });
 
 test('getSystemPrompt does not elevate persisted project plans into system instructions', async () => {

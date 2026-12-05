@@ -45,22 +45,23 @@ If SmartScreen still shows *"Windows protected your PC"*, click **More info** �
 
 ### 🤖 Coding Agent
 - Create files, edit code, run commands, debug errors — plans first for complex tasks, then works through every step without stopping to ask "should I continue?"
-- Any Ollama model, or OpenAI / Anthropic / DeepSeek / custom OpenAI-compatible API
+- Any Ollama model, or OpenAI / Anthropic / DeepSeek / FreeModel / custom OpenAI-compatible API
 - **Attach files or folders** to a message for extra context, the same way you'd attach files in Claude
 - **Live side panel** — tracks plan progress step-by-step and shows the project's file list as it changes, so you always know what the agent is doing
 
 ### 🛡️ Security Agent
 - **Audits your codebase** — "audit this app" scans every file, flags vulnerabilities, insecure patterns, and missing validation, then fixes what it finds
-- **Real pentest tooling** — nmap, sqlmap, nikto, hydra, gobuster and more; auto-analyzes their output instead of just dumping it back at you
+- **Authorized security testing** — external HTTP requests and common scanner commands require explicit user approval; keep testing within a confirmed target scope
 - **CVE lookups** — matches software/service versions against the NVD database
 - **Full report generation** — findings rated by severity with CVSS scores and concrete remediation steps
-- **WAF/CDN bypass and bug bounty methodology** for authorized engagements
+- **Remediation-focused reporting** — findings include severity, evidence, and practical fixes
 
 ### 🛟 Safety Net
 - `git_checkpoint` / `git_revert` — private snapshots that do not alter the branch or index; restores ask before overwriting and require an existing Git commit
 - `apply_patch` — unified-diff editing, more reliable than exact-match
 - Syntax check on every write
 - `run_tests` — verifies its own work instead of just claiming success
+- Chat history is encrypted in the local app data; the local key is stored alongside it, so this is not protection against malware or a compromised user account
 - Project memory, plans, indexes, summaries, and saved tool output stay in Kode's per-user app data, outside the repository
 
 ### 🔎 Semantic Code Search
@@ -112,9 +113,12 @@ If SmartScreen still shows *"Windows protected your PC"*, click **More info** �
 | OpenAI | `gpt-6-astra` | Top-tier — hardest end-to-end coding/reasoning tasks |
 | Claude | `claude-opus-5` | Complex agentic coding, Anthropic's own recommendation |
 | Claude | `claude-sonnet-5` | Best speed/intelligence balance for everyday use |
+| FreeModel | `gpt-6-luna` | OpenAI-compatible gateway; currently advertises 1M free plan tokens/month |
 | Other (Custom) | — | Any OpenAI-compatible endpoint — pick whatever model that provider recommends |
 
 > Cloud model names change fast — the Settings dropdown always fetches each provider's live model list, so treat this table as a starting point rather than the final word.
+
+FreeModel setup: create an account and API key at [freemodel.in](https://freemodel.in), then choose **FreeModel** in Kode Settings, enter the key, and use **Test API Key**. Kode uses `https://freemodel.in/v1` and loads available models automatically. FreeModel currently lists 1M free plan tokens per month; model multipliers and plan terms affect usage, so check its site for current limits.
 
 ## 🚀 Quick Start
 

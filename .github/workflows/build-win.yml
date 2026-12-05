@@ -27,7 +27,7 @@ jobs:
         run: npm ci
 
       - name: Verify
-        run: npm test && npm run lint
+        run: bash src/renderer/vendor/fetch-vendor-libs.sh --verify && npm test && npm run lint
 
       - name: Build .exe (${{ matrix.arch }})
         run: npx electron-builder --win nsis --${{ matrix.arch }} --publish never

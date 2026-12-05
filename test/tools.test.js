@@ -10,6 +10,7 @@ const { createServer } = require('node:http');
 
 const tools = require('../src/agent/tools');
 const plan = require('../src/agent/plan');
+const embeddings = require('../src/agent/embeddings');
 const { projectStatePath } = require('../src/agent/projectStateStore');
 
 function makeTempDir() {
@@ -151,6 +152,15 @@ test('read_file without offset/limit keeps the old whole-file-or-first-50KB beha
   assert.doesNotMatch(result, /showing lines/);
 });
 
+test('read_file bounds memory use for huge line-range requests', async () => {
+  const dir = makeTempDir();
+  const file = path.join(dir, 'huge.txt');
+  fs.writeFileSync(file, '');
+  fs.truncateSync(file, 16 * 1024 * 1024 + 1);
+  const result = await tools.read_file({ path: 'huge.txt', offset: 1, limit: 1 }, dir);
+  assert.match(result, /too large for a line-range read/);
+});
+
 test('list_directory lists files and folders', async () => {
   const dir = makeTempDir();
   fs.writeFileSync(path.join(dir, 'a.txt'), 'x');
@@ -245,6 +255,32 @@ test('security_audit skips node_modules and other noise directories', async () =
   fs.writeFileSync(path.join(dir, 'app.js'), 'function add(a, b) { return a + b; }\n');
   const result = await tools.security_audit({}, dir);
   assert.match(result, /no pattern-matched issues found/);
+});
+
+test('security audit and embedding walks skip symlinks that point outside the project', async (t) => {
+  const project = makeTempDir();
+  const outside = path.join(os.tmpdir(), `kode-outside-${process.pid}-${Date.now()}.js`);
+  fs.writeFileSync(outside, 'eval(secret);\n');
+  try {
+    fs.symlinkSync(outside, path.join(project, 'external.js'));
+  } catch (err) {
+    if (process.platform === 'win32') return t.skip(`Windows symlink privilege unavailable: ${err.message}`);
+    throw err;
+  }
+
+  const audit = await tools.security_audit({}, project);
+  assert.doesNotMatch(audit, /external\.js/);
+  assert.doesNotMatch(audit, /eval/);
+  assert.deepEqual(embeddings.walkFiles(project), []);
+});
+
+test('security_audit reports when the file-count cap makes the scan incomplete', async () => {
+  const dir = makeTempDir();
+  for (let i = 0; i < 1001; i++) {
+    fs.writeFileSync(path.join(dir, `f${String(i).padStart(4, '0')}.js`), 'const safe = true;\n');
+  }
+  const result = await tools.security_audit({}, dir);
+  assert.match(result, /1000-file scan limit reached, audit incomplete/);
 });
 
 test('security_audit can be scoped to a specific subdirectory or file via the path param', async () => {
@@ -349,6 +385,21 @@ test('run_command does not ask for confirmation on ordinary (non-risky) commands
   const result = await tools.run_command({ command: 'echo hello-from-kode-test' }, null, toolContext);
   assert.match(result, /hello-from-kode-test/);
   assert.equal(called, false, 'confirmRiskyCommand should only be consulted for the risky-but-allowed tier');
+});
+
+test('run_command blocks active security-testing commands unless separately approved', async () => {
+  const blockedWithoutCallback = await tools.run_command({ command: 'nmap example.invalid' });
+  assert.match(blockedWithoutCallback, /active security-testing commands require explicit user approval/);
+
+  let askedWith = null;
+  const blockedByUser = await tools.run_command({ command: 'nmap example.invalid' }, null, {
+    confirmSecurityAction: async (command, label) => {
+      askedWith = { command, label };
+      return false;
+    },
+  });
+  assert.match(blockedByUser, /user did not approve/);
+  assert.deepEqual(askedWith, { command: 'nmap example.invalid', label: 'active security-testing command' });
 });
 
 test('run_command fails safe (blocks) if confirmRiskyCommand throws', async () => {
@@ -837,12 +888,25 @@ test('http_request bounds response buffering and rejects non-HTTP protocols', as
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const address = server.address();
-    const result = await tools.http_request({ url: `http://127.0.0.1:${address.port}/` }, null);
+    const result = await tools.http_request({ url: `http://127.0.0.1:${address.port}/` }, null, {
+      confirmSecurityAction: async () => true,
+    });
     assert.match(result, /exceeded the 1048576 byte limit/);
   } finally {
     await new Promise(resolve => server.close(resolve));
   }
   assert.match(await tools.http_request({ url: 'file:///etc/passwd' }, null), /only HTTP and HTTPS/);
+});
+
+test('http_request requires explicit approval before making a request', async () => {
+  assert.match(
+    await tools.http_request({ url: 'http://127.0.0.1:1/' }, null),
+    /require explicit user approval/
+  );
+  assert.match(
+    await tools.http_request({ url: 'http://127.0.0.1:1/' }, null, { confirmSecurityAction: async () => false }),
+    /user did not approve/
+  );
 });
 
 // ─── Git safety-net tools ────────────────────────────────────────────────────
@@ -982,6 +1046,52 @@ test('apply_patch creates a new file from a /dev/null diff', async () => {
   const result = await tools.apply_patch({ patch }, dir);
   assert.match(result, /✅ Created hello\.py/);
   assert.equal(fs.readFileSync(path.join(dir, 'hello.py'), 'utf-8'), 'print("hi")\nprint("bye")');
+});
+
+test('apply_patch refuses to overwrite an existing destination for a /dev/null diff', async () => {
+  const dir = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'existing.txt'), 'keep this content');
+  const patch = [
+    '--- /dev/null',
+    '+++ b/existing.txt',
+    '@@ -0,0 +1 @@',
+    '+replacement content',
+    '',
+  ].join('\n');
+  const result = await tools.apply_patch({ patch }, dir);
+  assert.match(result, /refusing to create existing\.txt: the destination already exists/);
+  assert.equal(fs.readFileSync(path.join(dir, 'existing.txt'), 'utf-8'), 'keep this content');
+});
+
+test('apply_patch deletes an existing file only when the diff removes all content', async () => {
+  const dir = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'remove.txt'), 'remove me\n');
+  const patch = [
+    '--- a/remove.txt',
+    '+++ /dev/null',
+    '@@ -1 +0,0 @@',
+    '-remove me',
+    '',
+  ].join('\n');
+  const result = await tools.apply_patch({ patch }, dir);
+  assert.match(result, /✅ Deleted remove\.txt/);
+  assert.equal(fs.existsSync(path.join(dir, 'remove.txt')), false);
+});
+
+test('apply_patch refuses a partial deletion diff without changing the file', async () => {
+  const dir = makeTempDir();
+  fs.writeFileSync(path.join(dir, 'keep.txt'), 'remove this\nkeep this\n');
+  const patch = [
+    '--- a/keep.txt',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-remove this',
+    ' keep this',
+    '',
+  ].join('\n');
+  const result = await tools.apply_patch({ patch }, dir);
+  assert.match(result, /diff does not remove the entire file/);
+  assert.equal(fs.readFileSync(path.join(dir, 'keep.txt'), 'utf-8'), 'remove this\nkeep this\n');
 });
 
 test('apply_patch modifies an existing file via a single hunk', async () => {

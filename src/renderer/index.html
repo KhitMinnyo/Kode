@@ -296,6 +296,10 @@
               <span class="tab-icon">🌐</span>
               OpenRouter
             </button>
+            <button class="provider-tab" data-provider="freemodel" id="tab-freemodel">
+              <span class="tab-icon">🆓</span>
+              FreeModel
+            </button>
             <button class="provider-tab" data-provider="lmstudio" id="tab-lmstudio">
               <span class="tab-icon">🖥️</span>
               LM Studio (Local)
@@ -506,6 +510,34 @@
             <span>🔍</span> Test API Key
           </button>
           <div class="connection-result" id="openrouter-result"></div>
+        </div>
+
+        <!-- FreeModel Config — fixed OpenAI-compatible cloud endpoint. -->
+        <div class="provider-config" id="config-freemodel">
+          <div class="settings-group">
+            <div class="settings-group-title">
+              <span class="group-icon">🆓</span>
+              FreeModel
+            </div>
+            <div class="settings-field">
+              <label for="freemodel-key">API Key</label>
+              <div class="api-key-wrapper">
+                <input type="password" id="freemodel-key" placeholder="fm_..." />
+                <button class="api-key-toggle" id="toggle-freemodel-key-vis" title="Toggle visibility">👁</button>
+              </div>
+              <span class="field-hint">Create a key in your <a href="https://freemodel.in" target="_blank" rel="noopener noreferrer">FreeModel account</a>. The key is encrypted in Kode's local settings.</span>
+            </div>
+            <div class="settings-field">
+              <label for="freemodel-context-size">Model Context Window (tokens)</label>
+              <input type="number" id="freemodel-context-size" placeholder="32768" value="32768" min="512" step="512" />
+              <span class="field-hint">Set this to the selected model's context limit; FreeModel models have different limits. API endpoint: <code>https://freemodel.in/v1</code>.</span>
+            </div>
+            <div class="field-hint">FreeModel currently advertises 1M free plan tokens per month. Model token multipliers and plan terms affect usage.</div>
+          </div>
+          <button class="test-connection-btn" id="test-freemodel-btn">
+            <span>🔍</span> Test API Key
+          </button>
+          <div class="connection-result" id="freemodel-result"></div>
         </div>
 
         <!-- LM Studio Config — a local OpenAI-compatible server (lmstudio.ai). No API

@@ -216,11 +216,15 @@ contextBridge.exposeInMainWorld('kode', {
    * only way a dropped/pasted file can be resolved to a path the agent's tools can
    * open — and it has to happen here in the preload, where `webUtils` lives.
    * @param {File} file
-   * @returns {string} The absolute path, or '' for a file with no path (clipboard image data)
-   */
-  getPathForFile: (file) => {
+    * @returns {Promise<string>} The absolute path after main-process authorization,
+    *   or '' for a file with no path (clipboard image data)
+    */
+  getPathForFile: async (file) => {
     try {
-      return webUtils.getPathForFile(file) || '';
+      const filePath = webUtils.getPathForFile(file) || '';
+      if (!filePath) return '';
+      const result = await ipcRenderer.invoke('register-dropped-attachment', filePath);
+      return result?.success ? result.path : '';
     } catch {
       return '';
     }
@@ -322,6 +326,12 @@ contextBridge.exposeInMainWorld('kode', {
     return () => ipcRenderer.removeListener('confirm-command-request', handler);
   },
 
+  onConfirmCommandCancelled: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('confirm-command-cancelled', handler);
+    return () => ipcRenderer.removeListener('confirm-command-cancelled', handler);
+  },
+
   /**
    * Answer a pending confirm-command-request.
    * @param {string} requestId
@@ -344,6 +354,12 @@ contextBridge.exposeInMainWorld('kode', {
     const handler = (_event, data) => callback(data);
     ipcRenderer.on('ask-user-request', handler);
     return () => ipcRenderer.removeListener('ask-user-request', handler);
+  },
+
+  onAskUserCancelled: (callback) => {
+    const handler = (_event, data) => callback(data);
+    ipcRenderer.on('ask-user-cancelled', handler);
+    return () => ipcRenderer.removeListener('ask-user-cancelled', handler);
   },
 
   /**
