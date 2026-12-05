@@ -48,6 +48,19 @@ SHA256S=(
   c0845096a7c4a6741f362ac506c94c1c7d27dc603bcc1bf64a587f76f2dbe3a1
 )
 
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$1"
+  else
+    echo "No SHA-256 utility found (need sha256sum, shasum, or Node.js)." >&2
+    return 1
+  fi
+}
+
 any_failed=0
 any_fetched=0
 
@@ -59,7 +72,7 @@ for i in "${!FILES[@]}"; do
   if [ "$FORCE" -ne 1 ] && [ -f "$name" ]; then
     existing_size=$(wc -c < "$name" | tr -d ' ')
     if [ "$existing_size" -ge 1000 ]; then
-      existing_hash=$(node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$name")
+      existing_hash=$(file_sha256 "$name")
       if [ "$existing_hash" = "$expected_hash" ]; then
         echo "  ✔ $name verified ($existing_size bytes) — skipping"
         continue
@@ -87,7 +100,7 @@ for i in "${!FILES[@]}"; do
     any_failed=1
     continue
   fi
-  downloaded_hash=$(node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$name.tmp")
+  downloaded_hash=$(file_sha256 "$name.tmp")
   if [ "$downloaded_hash" != "$expected_hash" ]; then
     echo "  ⚠️  $name failed SHA-256 verification (expected $expected_hash, got $downloaded_hash); refusing to install it." >&2
     rm -f "$name.tmp"
