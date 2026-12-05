@@ -42,7 +42,7 @@ URLS=(
   "https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"
 )
 SHA256S=(
-  642278febf558c63fc04d075cfdc9b0764f6df927092a736c39d9e180ce0377f
+  837a6fa5b0c736b52bbde2b2b6190f305da3fc9ed41681db5321507057b5c846
   9f208d022102b1d0c7aebfecd8e42ca7997d5de636649d2b31ea63093d809019
   eb1f6b19880bc80a5fe34c6a61885173b60edda455ba7a33c98714db17d39f99
   c0845096a7c4a6741f362ac506c94c1c7d27dc603bcc1bf64a587f76f2dbe3a1
@@ -89,7 +89,7 @@ for i in "${!FILES[@]}"; do
   fi
   downloaded_hash=$(node -e 'const fs=require("fs");const c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex"))' "$name.tmp")
   if [ "$downloaded_hash" != "$expected_hash" ]; then
-    echo "  ⚠️  $name failed SHA-256 verification; refusing to install it." >&2
+    echo "  ⚠️  $name failed SHA-256 verification (expected $expected_hash, got $downloaded_hash); refusing to install it." >&2
     rm -f "$name.tmp"
     any_failed=1
     continue
