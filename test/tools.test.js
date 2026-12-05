@@ -280,7 +280,7 @@ test('security_audit reports when the file-count cap makes the scan incomplete',
     fs.writeFileSync(path.join(dir, `f${String(i).padStart(4, '0')}.js`), 'const safe = true;\n');
   }
   const result = await tools.security_audit({}, dir);
-  assert.match(result, /1000-file scan limit reached, audit incomplete/);
+  assert.match(result, /1000-file scan limit was reached, so this audit is incomplete/);
 });
 
 test('security_audit can be scoped to a specific subdirectory or file via the path param', async () => {

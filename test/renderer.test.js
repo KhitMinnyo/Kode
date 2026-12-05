@@ -119,6 +119,7 @@ async function bootApp({ models = [{ name: 'fake-model' }], projects = [], activ
     getAppVersion: async () => '1.1.2',
     checkForUpdates: async () => ({ updateAvailable: false }),
     getProjects: async () => ({ projects, activeIndex: activeProjectIndex }),
+    listFileTree: async (root) => ({ success: true, root, tree: [] }),
     getChats: async () => ({ chats: [], activeChatId: null }),
     getSettings: async () => ({ maxContextTokens: 16384 }),
     saveSettings: async (s) => { captured.saveSettingsCalls.push(s); return { success: true, settings: s }; },
