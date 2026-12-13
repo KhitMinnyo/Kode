@@ -214,6 +214,20 @@ class CustomClient {
   }
 
   /** Same 429-retry behavior as OpenAIClient — see its _streamRequestWithRetry for rationale. */
+  _getRateLimitWaitMs(err) {
+    if (err.retryAfter) return parseInt(err.retryAfter, 10) * 1000;
+
+    // FreeModel includes its suggested cooldown in the response body rather than
+    // consistently setting Retry-After. Keep this parsing scoped to its fixed host so
+    // other OpenAI-compatible APIs retain the existing generic fallback.
+    if (this._parsedBase?.hostname === 'freemodel.in') {
+      const match = err.message.match(/wait\s+(\d+)\s+seconds?/i);
+      if (match) return Number(match[1]) * 1000;
+    }
+
+    return 2000;
+  }
+
   async _streamRequestWithRetry(method, urlPath, body, onData, opts) {
     const MAX_RETRIES = 1;
     for (let attempt = 0; ; attempt++) {
@@ -221,7 +235,7 @@ class CustomClient {
         return await this._streamRequest(method, urlPath, body, onData, opts);
       } catch (err) {
         if (err.statusCode === 429 && attempt < MAX_RETRIES) {
-          const waitMs = err.retryAfter ? parseInt(err.retryAfter, 10) * 1000 : 2000;
+          const waitMs = this._getRateLimitWaitMs(err);
           console.warn(`[CustomClient] Rate limited (429) — retrying in ${waitMs}ms`);
           await new Promise((resolve) => setTimeout(resolve, waitMs));
           continue;

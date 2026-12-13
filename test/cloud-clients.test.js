@@ -211,6 +211,16 @@ test('CustomClient.chat rejects with a clear message when no base URL is configu
   );
 });
 
+test('CustomClient reads FreeModel 429 cooldowns without changing other API fallbacks', () => {
+  const freemodel = new CustomClient('fake-key', 'https://freemodel.in/v1');
+  const otherApi = new CustomClient('fake-key', 'https://example.com/v1');
+  const error = new Error('Free plan limit reached. Please wait 11 seconds and try again.');
+
+  assert.equal(freemodel._getRateLimitWaitMs(error), 11000);
+  assert.equal(otherApi._getRateLimitWaitMs(error), 2000);
+  assert.equal(freemodel._getRateLimitWaitMs({ ...error, retryAfter: '3' }), 3000);
+});
+
 test('CustomClient parses an https base URL into hostname/port/pathPrefix', () => {
   const client = new CustomClient('', 'https://api.groq.com/openai/v1/');
   assert.equal(client._parsedBase.hostname, 'api.groq.com');

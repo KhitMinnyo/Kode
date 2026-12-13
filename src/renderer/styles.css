@@ -1383,6 +1383,7 @@ body.resizing-panel {
   color: #fff;
   border-top-right-radius: 4px;
   box-shadow: 0 4px 20px rgba(99,102,241,0.25);
+  white-space: pre-wrap;
 }
 
 /* Assistant bubble */

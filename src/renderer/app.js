@@ -51,6 +51,7 @@
       chatId: null,
       model: null,
       conversationHistory: [],   // { role, content }
+      draft: '',                 // Unsent composer text, isolated per tab
       isGenerating: false,
       currentAssistantMessage: '',
       currentAssistantEl: null,  // DOM element — detached while backgrounded, live in #messages-container once focused
@@ -592,9 +593,18 @@
     if (index === state.activeTabIndex) return;
     if (index < 0 || index >= state.tabs.length) return;
 
+    const previousTab = activeTab();
+    const input = messageInput();
+    if (previousTab && input) previousTab.draft = input.value;
+
     state.activeTabIndex = index;
     const tab = activeTab();
     if (!tab) return;
+
+    if (input) {
+      input.value = tab.draft || '';
+      autoResize();
+    }
 
     // Mirror onto the legacy globals a few panels still read directly.
     state.activeChatId = tab.chatId;
@@ -719,7 +729,7 @@
     }
 
     const current = activeTab();
-    if (current && !current.isGenerating && current.projectIndex === -1 && !current.chatId && current.conversationHistory.length === 0) {
+    if (current && !current.isGenerating && current.projectIndex === -1 && !current.chatId && current.conversationHistory.length === 0 && !current.draft.trim()) {
       const project = state.projects[index];
       if (!project) return;
       current.projectIndex = index;
@@ -781,7 +791,11 @@
           sendMessage();
         }
       });
-      input.addEventListener('input', autoResize);
+      input.addEventListener('input', () => {
+        autoResize();
+        const tab = activeTab();
+        if (tab) tab.draft = input.value;
+      });
     }
 
     // New chat
@@ -954,43 +968,47 @@
   }
 
   /** Writes clipboard image bytes to disk via main.js and stages the result as a chip. */
-  async function addPastedImage(file) {
+  function addPastedImage(file) {
     const tab = activeTab();
     if (!tab) return;
 
     const id = String(++tab._attachmentIdCounter);
     const name = file.name || 'Pasted image';
-    tab.attachments.push({
+    const entry = {
       id, path: null, name, type: 'image', content: null,
       data: null, mediaType: file.type || 'image/png', previewUrl: null,
       status: 'loading', error: null,
-    });
+    };
+    tab.attachments.push(entry);
     renderAttachments();
 
-    try {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      const result = await window.kode.savePastedImage(bytes, file.type || 'image/png', name);
-      const entry = tab.attachments.find(a => a.id === id);
-      if (!entry) return; // removed while saving
-      if (result.success) {
-        entry.path = result.path;
-        entry.name = result.name;
-        entry.mediaType = result.mediaType;
-        entry.data = result.data;
-        entry.previewUrl = `data:${result.mediaType};base64,${result.data}`;
-        entry.status = 'ready';
-      } else {
-        entry.status = 'error';
-        entry.error = result.error || 'Failed to save image';
+    entry.pending = (async () => {
+      try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const result = await window.kode.savePastedImage(bytes, file.type || 'image/png', name);
+        const current = tab.attachments.find(a => a.id === id);
+        if (!current) return; // removed while saving
+        if (result.success) {
+          current.path = result.path;
+          current.name = result.name;
+          current.mediaType = result.mediaType;
+          current.data = result.data;
+          current.previewUrl = `data:${result.mediaType};base64,${result.data}`;
+          current.status = 'ready';
+        } else {
+          current.status = 'error';
+          current.error = result.error || 'Failed to save image';
+        }
+      } catch (err) {
+        const current = tab.attachments.find(a => a.id === id);
+        if (current) {
+          current.status = 'error';
+          current.error = err.message || String(err);
+        }
       }
-    } catch (err) {
-      const entry = tab.attachments.find(a => a.id === id);
-      if (entry) {
-        entry.status = 'error';
-        entry.error = err.message || String(err);
-      }
-    }
-    renderAttachments();
+      renderAttachments();
+    })();
+    return entry.pending;
   }
 
   /* ==========================================================
@@ -1380,7 +1398,7 @@
     }
   }
 
-  async function addAttachment(attachedPath) {
+  function addAttachment(attachedPath) {
     // Attachments are staged for whichever tab is focused at attach-time.
     const tab = activeTab();
     if (!tab) return;
@@ -1390,37 +1408,41 @@
 
     const id = String(++tab._attachmentIdCounter);
     const name = attachedPath.split(/[\\/]/).pop() || attachedPath;
-    tab.attachments.push({ id, path: attachedPath, name, type: null, content: null, status: 'loading', error: null });
+    const entry = { id, path: attachedPath, name, type: null, content: null, status: 'loading', error: null };
+    tab.attachments.push(entry);
     renderAttachments();
 
-    try {
-      const result = await window.kode.getAttachmentContent(attachedPath);
-      const entry = tab.attachments.find(a => a.id === id);
-      if (!entry) return; // removed while loading
-      if (result.success) {
-        entry.type = result.type;
-        if (result.type === 'image') {
-          // An image has no text content to inject — it travels to the model as real
-          // image content instead (see the send path below).
-          entry.data = result.data;
-          entry.mediaType = result.mediaType;
-          entry.previewUrl = `data:${result.mediaType};base64,${result.data}`;
+    entry.pending = (async () => {
+      try {
+        const result = await window.kode.getAttachmentContent(attachedPath);
+        const current = tab.attachments.find(a => a.id === id);
+        if (!current) return; // removed while loading
+        if (result.success) {
+          current.type = result.type;
+          if (result.type === 'image') {
+            // An image has no text content to inject — it travels to the model as real
+            // image content instead (see the send path below).
+            current.data = result.data;
+            current.mediaType = result.mediaType;
+            current.previewUrl = `data:${result.mediaType};base64,${result.data}`;
+          } else {
+            current.content = result.content;
+          }
+          current.status = 'ready';
         } else {
-          entry.content = result.content;
+          current.status = 'error';
+          current.error = result.error || 'Failed to read';
         }
-        entry.status = 'ready';
-      } else {
-        entry.status = 'error';
-        entry.error = result.error || 'Failed to read';
+      } catch (err) {
+        const current = tab.attachments.find(a => a.id === id);
+        if (current) {
+          current.status = 'error';
+          current.error = err.message || String(err);
+        }
       }
-    } catch (err) {
-      const entry = tab.attachments.find(a => a.id === id);
-      if (entry) {
-        entry.status = 'error';
-        entry.error = err.message || String(err);
-      }
-    }
-    renderAttachments();
+      renderAttachments();
+    })();
+    return entry.pending;
   }
 
   function removeAttachment(id) {
@@ -1541,12 +1563,39 @@
     // button/Enter key only ever apply to what's on screen.
     const tab = activeTab();
     if (!tab) return;
+    if (tab.isPreparingSend) return;
 
-    const text = input.value.trim();
+    if (tab === activeTab()) tab.draft = input.value;
+    if (tab.isGenerating) return;
+
+    if (tab.attachments.some(a => a.status === 'loading' && a.pending)) {
+      tab.isPreparingSend = true;
+      try {
+        while (tab.attachments.some(a => a.status === 'loading' && a.pending)) {
+          const pendingAttachments = tab.attachments
+            .filter(a => a.status === 'loading' && a.pending)
+            .map(a => a.pending);
+          await Promise.all(pendingAttachments);
+        }
+      } finally {
+        tab.isPreparingSend = false;
+      }
+    }
+
+    if (tab === activeTab()) tab.draft = input.value;
+    const text = tab.draft.trim();
+    const model = tab.model || state.currentModel;
+
+    const failedAttachments = tab.attachments.filter(a => a.status === 'error');
+    if (failedAttachments.length > 0) {
+      appendTabError(tab, `Couldn't prepare ${failedAttachments.map(a => `"${a.name}"`).join(', ')}. Remove the failed attachment and try again.`);
+      return;
+    }
+
     const readyAttachments = tab.attachments.filter(a => a.status === 'ready');
-    if ((!text && readyAttachments.length === 0) || tab.isGenerating) return;
-    if (!state.currentModel) {
-      appendError('Please select a model first.');
+    if (!text && readyAttachments.length === 0) return;
+    if (!model) {
+      appendTabError(tab, 'Please select a model first.');
       return;
     }
 
@@ -1558,27 +1607,33 @@
     // Clear input, reset height, and empty the attachment tray immediately (like
     // Claude's own attach UI) — this turn's attachments are captured in
     // readyAttachments above before the tray is cleared.
-    input.value = '';
-    input.style.height = 'auto';
+    tab.draft = '';
+    if (tab === activeTab()) {
+      input.value = '';
+      input.style.height = 'auto';
+    }
     tab.attachments = [];
-    renderAttachments();
+    if (tab === activeTab()) renderAttachments();
 
     // Remove welcome if present
-    removeWelcome();
+    if (tab === activeTab()) removeWelcome();
 
     const displayText = text || (readyAttachments.length === 1 ? `Check ${readyAttachments[0].name}` : 'Check these attachments');
 
     // Append user message — clean text only; attachment content is injected into
     // messageToSend below, never shown raw here, so a big attached file doesn't
     // balloon the chat itself. Small static chips show what was attached.
-    const container = messagesContainer();
-    const userMsg = createMessageElement('user', displayText);
-    if (readyAttachments.length > 0) {
-      const bubble = userMsg.querySelector('.message-bubble');
-      if (bubble) bubble.appendChild(createAttachmentChipsDisplay(readyAttachments));
+    let container = null;
+    if (tab === activeTab()) {
+      container = messagesContainer();
+      const userMsg = createMessageElement('user', displayText);
+      if (readyAttachments.length > 0) {
+        const bubble = userMsg.querySelector('.message-bubble');
+        if (bubble) bubble.appendChild(createAttachmentChipsDisplay(readyAttachments));
+      }
+      container.appendChild(userMsg);
+      scrollToBottom();
     }
-    container.appendChild(userMsg);
-    scrollToBottom();
 
     // Add to history (clean text — matches what's displayed/restored later; the
     // attachment content itself only affects this one turn's request, same
@@ -1587,6 +1642,7 @@
 
     // Auto-create chat if this tab doesn't have one yet
     if (!tab.chatId) {
+      tab.model = model;
       await createNewChat(displayText.substring(0, 40).trim() || 'New Chat', tab);
     }
     // Auto-title if this is the first user message
@@ -1601,14 +1657,17 @@
     tab.isGenerating = true;
     tab.currentAssistantMessage = '';
     tab.toolResults = [];
-    tab.model = state.currentModel;
+    tab.model = model;
     setGeneratingUI(tab, true);
     renderTabBar();
 
     // Show typing indicator
-    const typingEl = createTypingIndicator();
-    container.appendChild(typingEl);
-    scrollToBottom();
+    if (tab === activeTab()) {
+      container = messagesContainer();
+      const typingEl = createTypingIndicator();
+      container.appendChild(typingEl);
+      scrollToBottom();
+    }
 
     // Build what the model actually receives: the user's text plus each ready
     // attachment's content (already formatted with a "[Attached file/folder: ...]"
@@ -1649,14 +1708,14 @@
     try {
       await window.kode.sendMessage(
         tab.id,
-        state.currentModel,
+        model,
         messageToSend,
         tab.conversationHistory.slice(0, -1), // history excludes the new message (already sent as 'message' param)
         tab.projectPath,
         images,
       );
     } catch (err) {
-      removeTypingIndicator();
+      if (tab === activeTab()) removeTypingIndicator();
       tab.isGenerating = false;
       setGeneratingUI(tab, false);
       renderTabBar();
@@ -1668,7 +1727,7 @@
       tab._lastStatusKind = null;
       tab._tokenCount = 0;
       if (tab === activeTab()) clearAgentStatus();
-      appendError(`Failed to send message: ${err.message || err}`);
+      appendTabError(tab, `Failed to send message: ${err.message || err}`);
     }
   }
 
@@ -1900,7 +1959,10 @@
     if (send)  send.disabled = generating;
     if (send)  send.style.display = generating ? 'none' : 'flex';
     if (stop)  stop.classList.toggle('visible', generating);
-    if (input) input.disabled = generating;
+    if (input) {
+      input.disabled = false;
+      input.placeholder = generating ? 'Type a follow-up while this tab works…' : 'Send a message…';
+    }
   }
 
   function removeTypingIndicator() {
@@ -1914,6 +1976,11 @@
     const msg = createMessageElement('error', `⚠️ ${text}`);
     container.appendChild(msg);
     scrollToBottom();
+  }
+
+  function appendTabError(tab, text) {
+    if (tab === activeTab()) appendError(text);
+    else tab.lastError = text;
   }
 
   function scrollToBottom() {
@@ -2484,7 +2551,7 @@
       const projectPath = project ? project.path : null;
       const result = await window.kode.createChat({
         title: title || 'New Chat',
-        model: state.currentModel || '',
+        model: tab.model || state.currentModel || '',
         projectPath,
       });
       if (result.success) {
@@ -2511,7 +2578,7 @@
     }
 
     const current = activeTab();
-    if (current && !current.isGenerating && !current.chatId && current.conversationHistory.length === 0) {
+    if (current && !current.isGenerating && !current.chatId && current.conversationHistory.length === 0 && !current.draft.trim()) {
       await loadChatIntoTab(current, chatId);
       renderTabBar();
       return;

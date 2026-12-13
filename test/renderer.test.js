@@ -268,8 +268,26 @@ test('an unbound tab clears the global project and sends an explicit null projec
   assert.equal(captured.sendMessageCalls[0].projectPath, null);
 });
 
+test('sent multiline user messages preserve line breaks in the chat bubble', async () => {
+  const { dom, window, document } = await bootApp();
+  after(() => dom.window.close());
+
+  const style = document.createElement('style');
+  style.textContent = fs.readFileSync(path.join(RENDERER_DIR, 'styles.css'), 'utf8');
+  document.head.appendChild(style);
+
+  const input = document.getElementById('message-input');
+  input.value = 'first line\nsecond line\nthird line';
+  document.getElementById('send-btn').click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+
+  const bubble = document.querySelector('.message.user .message-bubble');
+  assert.ok(bubble.textContent.startsWith('first line\nsecond line\nthird line'));
+  assert.equal(window.getComputedStyle(bubble).whiteSpace, 'pre-wrap');
+});
+
 test('renderer parallel tabs and ask_user modal', async (t) => {
-  const { dom, document, captured } = await bootApp();
+  const { dom, window, document, captured } = await bootApp();
   // app.js's init() unconditionally starts a real setInterval (the periodic
   // connection health-check) that outlives any of our stimuli and would
   // otherwise keep the test process alive forever. A real Electron window
@@ -305,15 +323,30 @@ test('renderer parallel tabs and ask_user modal', async (t) => {
     assert.ok(messages().textContent.includes('Hello'));
   });
 
-  await t.test('opening a second tab focuses it and hides tab 1\'s content', async () => {
+  await t.test('composer stays usable during generation and drafts stay with their tab', async () => {
+    assert.equal(input.disabled, false, 'a running response must not disable the composer');
+    input.value = 'Draft for tab 1';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+
     $('.tab-bar-add-btn').click();
     await new Promise((r) => setTimeout(r, 10));
 
     const pills = document.querySelectorAll('.tab-pill');
     assert.equal(pills.length, 2);
     assert.ok(pills[1].classList.contains('active'));
+    assert.equal(input.value, '', 'a new tab must not inherit the previous tab draft');
     assert.ok(messages().querySelector('#welcome-screen'));
     assert.ok(!messages().textContent.includes('Hello'));
+
+    input.value = 'Draft for tab 2';
+    input.dispatchEvent(new window.Event('input', { bubbles: true }));
+    pills[0].click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(input.value, 'Draft for tab 1');
+
+    document.querySelectorAll('.tab-pill')[1].click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(input.value, 'Draft for tab 2');
   });
 
   await t.test('a backgrounded tab keeps accumulating tokens without leaking into the focused tab', async () => {
@@ -332,6 +365,7 @@ test('renderer parallel tabs and ask_user modal', async (t) => {
     tab2Id = captured.sendMessageCalls[1].tabId;
     assert.ok(tab2Id);
     assert.notEqual(tab2Id, tab1Id);
+    assert.equal(captured.sendMessageCalls[1].message, 'Hello from tab 2');
   });
 
   await t.test('tab 2 shows its own finished response once focused', async () => {
@@ -349,6 +383,7 @@ test('renderer parallel tabs and ask_user modal', async (t) => {
     assert.ok(document.querySelectorAll('.tab-pill')[0].classList.contains('active'));
     assert.ok(messages().textContent.includes('Hello world'));
     assert.ok(!messages().textContent.includes('Reply for tab 2'));
+    assert.equal(input.value, 'Draft for tab 1');
 
     captured.onStreamEnd({ tabId: tab1Id, response: 'Hello world', toolResults: [] });
     await new Promise((r) => setTimeout(r, 10));
@@ -360,6 +395,7 @@ test('renderer parallel tabs and ask_user modal', async (t) => {
     await new Promise((r) => setTimeout(r, 10));
     assert.ok(messages().textContent.includes('Reply for tab 2'));
     assert.ok(!messages().textContent.includes('Hello world'));
+    assert.equal(input.value, '', 'sending tab 2 must clear only tab 2 draft');
   });
 
   await t.test('closing a backgrounded tab calls closeTab and leaves the remaining tab intact', async () => {
@@ -572,6 +608,42 @@ test('pasting a screenshot into the chat box stages it and sends it as an image'
     assert.equal(captured.savePastedImageCalls.length, 1, 'no new image was saved');
     assert.equal(document.getElementById('attachments-row').hidden, true);
   });
+});
+
+test('sending immediately after pasting waits until the screenshot is ready', async (t) => {
+  const { dom, window, document, captured } = await bootApp();
+  after(() => dom.window.close());
+  const input = document.getElementById('message-input');
+  const file = new window.File([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], 'Screenshot.png', { type: 'image/png' });
+  let finishSave;
+  window.kode.savePastedImage = () => new Promise((resolve) => { finishSave = resolve; });
+
+  const paste = new window.Event('paste', { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, 'clipboardData', {
+    value: { items: [{ kind: 'file', type: 'image/png', getAsFile: () => file }] },
+  });
+  input.dispatchEvent(paste);
+  input.value = 'Describe this screenshot';
+  document.getElementById('send-btn').click();
+
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(captured.sendMessageCalls.length, 0, 'send must wait for clipboard image persistence');
+
+  finishSave({
+    success: true,
+    path: '/tmp/pasted-attachments/Screenshot.png',
+    name: 'Screenshot.png',
+    mediaType: 'image/png',
+    data: 'aGVsbG8=',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+
+  assert.equal(captured.sendMessageCalls.length, 1);
+  const [sentImage] = captured.sendMessageCalls[0].images;
+  assert.equal(sentImage.data, 'aGVsbG8=');
+  assert.equal(sentImage.mediaType, 'image/png');
+  assert.equal(sentImage.name, 'Screenshot.png');
+  assert.equal(sentImage.path, '/tmp/pasted-attachments/Screenshot.png');
 });
 
 test('dropping a file from Finder attaches it by path rather than re-reading its bytes', async (t) => {
