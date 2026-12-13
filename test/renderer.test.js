@@ -323,6 +323,11 @@ test('renderer parallel tabs and ask_user modal', async (t) => {
     assert.ok(messages().textContent.includes('Hello'));
   });
 
+  await t.test('multi-agent preparation phases are visible in the activity header', () => {
+    captured.onAgentStatus({ tabId: tab1Id, status: 'thinking', message: 'Multi-agent: Planner and read-only Explorer are preparing context...' });
+    assert.equal($('#status-text').textContent, 'Multi-agent: Planner and read-only Explorer are preparing context...');
+  });
+
   await t.test('composer stays usable during generation and drafts stay with their tab', async () => {
     assert.equal(input.disabled, false, 'a running response must not disable the composer');
     input.value = 'Draft for tab 1';

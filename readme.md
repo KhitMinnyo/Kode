@@ -45,6 +45,7 @@ If SmartScreen still shows *"Windows protected your PC"*, click **More info** �
 
 ### 🤖 Coding Agent
 - Create files, edit code, run commands, debug errors — plans first for complex tasks, then works through every step without stopping to ask "should I continue?"
+- **Multi-agent preparation for complex project tasks** — Planner and read-only Explorer agents work in parallel; the primary agent verifies their notes and remains the only agent that edits files or runs commands
 - Any Ollama model, or OpenAI / Anthropic / DeepSeek / FreeModel / custom OpenAI-compatible API
 - **Attach files or folders** to a message for extra context, the same way you'd attach files in Claude
 - **Live side panel** — tracks plan progress step-by-step and shows the project's file list as it changes, so you always know what the agent is doing

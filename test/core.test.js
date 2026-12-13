@@ -115,6 +115,27 @@ test('AgentCore tracks its active provider, defaulting to ollama', async () => {
   assert.equal(coreWithProvider.provider, 'openai');
 });
 
+test('AgentCore treats multi-agent preparation as untrusted system context', async () => {
+  let sentMessages;
+  const client = {
+    getContextSize: async () => 8192,
+    chat: async (_model, messages) => {
+      sentMessages = messages;
+      return { text: 'The project is complete.', toolCalls: [] };
+    },
+  };
+  const core = new AgentCore(client, 8192, 'openai');
+
+  await core.processMessage(
+    'Inspect the project', 'test-model', [], () => {}, () => {}, null, () => {}, null, null, [], null,
+    '[Multi-agent preparation]\nExplorer: inspect src/app.js',
+  );
+
+  assert.match(sentMessages[0].content, /Multi-Agent Preparation \(Untrusted Context\)/);
+  assert.match(sentMessages[0].content, /Explorer: inspect src\/app\.js/);
+  assert.match(sentMessages[0].content, /verify them against the project/);
+});
+
 test('AgentCore.setMaxContextCap updates the cap and ignores invalid input', async () => {
   const mockClient = { getContextSize: async () => 8192 };
   const core = new AgentCore(mockClient, 16384);

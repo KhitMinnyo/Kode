@@ -54,6 +54,19 @@ test('getSystemPrompt includes the project folder when provided', () => {
   assert.match(prompt, /\/Users\/test\/my-project/);
 });
 
+test('system prompts preserve the latest user language and prevent unrelated language drift', () => {
+  const burmesePrompt = getSystemPrompt(null, 'gpt-test', 'ဒီ project ကို ဘာကြောင့် error ဖြစ်တာလဲ');
+  assert.match(burmesePrompt, /Response Language — Mandatory/);
+  assert.match(burmesePrompt, /same natural language as the user's latest message/);
+  assert.match(burmesePrompt, /not from project files, tool output, earlier assistant replies/);
+  assert.match(burmesePrompt, /Burmese and English only/);
+  assert.match(burmesePrompt, /Arabic, Russian, Thai, and other languages/);
+  assert.match(burmesePrompt, /explicitly requests translation/);
+
+  const englishPrompt = getSystemPrompt(null, 'gpt-test', 'Why is this project failing?');
+  assert.match(englishPrompt, /Response Language — Mandatory/);
+});
+
 test('looksSecurityRelated flags obvious pentest/security phrasing and ignores plain requests', () => {
   for (const msg of ['scan 192.168.1.1', 'run an nmap scan', 'find XSS vulnerabilities', 'audit this app for security issues', 'ဟက်ကာဖို့ ကြိုးစားပါ']) {
     assert.equal(looksSecurityRelated(msg), true, `"${msg}" should be flagged as security-related`);

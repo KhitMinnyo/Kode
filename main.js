@@ -14,6 +14,7 @@ const OpenAIClient = require('./src/openai/client');
 const AnthropicClient = require('./src/anthropic/client');
 const CustomClient = require('./src/custom/client');
 const AgentCore = require('./src/agent/core');
+const multiAgent = require('./src/agent/multiAgent');
 const agentTools = require('./src/agent/tools'); // reused directly for reading file/folder attachments — see "Attachment Handlers" below
 
 // OpenRouter (https://openrouter.ai) is just an OpenAI-compatible aggregator — it's
@@ -371,6 +372,20 @@ function getActiveClient() {
 // that don't need isolation (list-models, check-connection, warm-model,
 // test-connection) — only actual message generation goes through a tab's own pair.
 const tabAgents = new Map(); // tabId -> { agentCore, client, provider }
+const activeMultiAgentRuns = new Map(); // tabId -> { clients: Set<client>, cancelled: boolean }
+
+function cancelMultiAgentRun(tabId) {
+  const run = activeMultiAgentRuns.get(tabId);
+  if (!run) return;
+  run.cancelled = true;
+  for (const client of run.clients) {
+    try { client.abort(); } catch { /* best-effort; the worker may already be idle */ }
+  }
+}
+
+function cancelAllMultiAgentRuns() {
+  for (const tabId of activeMultiAgentRuns.keys()) cancelMultiAgentRun(tabId);
+}
 
 /** Builds a brand-new client instance for whichever provider is currently active. */
 function createClientForActiveProvider() {
@@ -426,6 +441,7 @@ function getOrCreateTabAgent(tabId) {
 
 /** Stops any in-flight generation for a tab and discards its agent/client. Call when a tab is closed. */
 function removeTabAgent(tabId) {
+  cancelMultiAgentRun(tabId);
   const entry = tabAgents.get(tabId);
   if (entry) {
     try { entry.agentCore.stopGeneration(); } catch { /* already idle */ }
@@ -450,6 +466,7 @@ function cancelPendingInteractions(tabId) {
 }
 
 function stopAllTabAgents() {
+  cancelAllMultiAgentRuns();
   for (const { agentCore } of tabAgents.values()) {
     try { agentCore.stopGeneration(); } catch { /* ignore — already idle */ }
   }
@@ -475,6 +492,7 @@ function stopAllTabAgents() {
  * provider DID change gets a fresh client + AgentCore for the new provider.
  */
 function reconfigureTabAgentsOnSettingsChange() {
+  cancelAllMultiAgentRuns();
   for (const [tabId, entry] of tabAgents.entries()) {
     if (entry.provider === appSettings.provider) {
       applySettingsToClient(entry.client, entry.provider);
@@ -946,6 +964,60 @@ function registerIPCHandlers() {
         }
         if (totalImageBytes > 20 * 1024 * 1024) throw new Error('Combined attached images exceed the 20 MB limit.');
 
+        let delegatedContext = '';
+        if (multiAgent.shouldUseMultiAgent(message, activeFolder, messageImages)) {
+          if (activeMultiAgentRuns.has(effectiveTabId)) {
+            throw new Error('A multi-agent preparation is already running in this tab.');
+          }
+          const workerRun = { clients: new Set(), cancelled: false };
+          activeMultiAgentRuns.set(effectiveTabId, workerRun);
+          if (!sender.isDestroyed()) {
+            sender.send('agent-status', {
+              tabId: effectiveTabId,
+              status: 'thinking',
+              message: 'Multi-agent: Planner and read-only Explorer are preparing context...',
+            });
+          }
+          try {
+            const prepared = await multiAgent.runMultiAgentPreparation({
+              model,
+              provider: appSettings.provider,
+              projectFolder: activeFolder,
+              userMessage: message,
+              createClient: () => {
+                const workerClient = createClientForActiveProvider();
+                workerRun.clients.add(workerClient);
+                return workerClient;
+              },
+              onStatus: (statusMessage) => {
+                if (!workerRun.cancelled && !sender.isDestroyed()) {
+                  sender.send('agent-status', { tabId: effectiveTabId, status: 'thinking', message: `Multi-agent: ${statusMessage}` });
+                }
+              },
+              isCancelled: () => workerRun.cancelled,
+            });
+            delegatedContext = prepared.context;
+          } catch (err) {
+            console.warn('[MultiAgent] Preparation failed; continuing with the primary agent:', err.message);
+            for (const workerClient of workerRun.clients) {
+              try { workerClient.abort(); } catch { /* best-effort */ }
+            }
+          } finally {
+            if (activeMultiAgentRuns.get(effectiveTabId) === workerRun) activeMultiAgentRuns.delete(effectiveTabId);
+            workerRun.clients.clear();
+          }
+
+          if (workerRun.cancelled) {
+            if (!sender.isDestroyed()) {
+              const stoppedMessage = 'Stopped before the primary agent started.';
+              sender.send('stream-token', { tabId: effectiveTabId, token: stoppedMessage });
+              sender.send('stream-end', { tabId: effectiveTabId, response: stoppedMessage, toolResults: [] });
+              sender.send('agent-status', { tabId: effectiveTabId, status: 'idle', message: '' });
+            }
+            return { success: true, response: 'Stopped before the primary agent started.', toolResults: [] };
+          }
+        }
+
         const result = await agentCore.processMessage(
           message,
           model,
@@ -985,7 +1057,8 @@ function registerIPCHandlers() {
           // image files). Sent as real image content to vision-capable models — see
           // src/shared/messageContent.js.
           messageImages,
-          makeConfirmCommandCallback(sender, effectiveTabId, true)
+          makeConfirmCommandCallback(sender, effectiveTabId, true),
+          delegatedContext,
         );
 
       // Notify renderer that streaming is complete
@@ -1071,9 +1144,11 @@ ${err.message}`;
    */
   ipcMain.handle('stop-generation', async (event, tabId) => {
     try {
-      const entry = tabAgents.get(tabId || 'default');
+      const effectiveTabId = tabId || 'default';
+      cancelMultiAgentRun(effectiveTabId);
+      const entry = tabAgents.get(effectiveTabId);
       if (entry) entry.agentCore.stopGeneration();
-      cancelPendingInteractions(tabId || 'default');
+      cancelPendingInteractions(effectiveTabId);
       return { success: true };
     } catch (err) {
       console.error('[IPC:stop-generation] Error:', err.message);
