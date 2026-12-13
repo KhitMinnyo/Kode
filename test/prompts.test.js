@@ -62,9 +62,14 @@ test('system prompts preserve the latest user language and prevent unrelated lan
   assert.match(burmesePrompt, /Burmese and English only/);
   assert.match(burmesePrompt, /Arabic, Russian, Thai, and other languages/);
   assert.match(burmesePrompt, /explicitly requests translation/);
+  assert.match(burmesePrompt, /Project File Language — Mandatory/);
+  assert.match(burmesePrompt, /Write all new or modified project-file content in English only/);
+  assert.match(burmesePrompt, /Never add Burmese text to a project file/);
+  assert.match(burmesePrompt, /All new code comments must be in English/);
 
   const englishPrompt = getSystemPrompt(null, 'gpt-test', 'Why is this project failing?');
   assert.match(englishPrompt, /Response Language — Mandatory/);
+  assert.match(englishPrompt, /Project File Language — Mandatory/);
 });
 
 test('looksSecurityRelated flags obvious pentest/security phrasing and ignores plain requests', () => {
